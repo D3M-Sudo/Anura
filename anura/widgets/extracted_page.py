@@ -27,6 +27,10 @@ from anura.services.share_service import get_share_service  # noqa: E402
 from anura.utils.signal_manager import SignalManagerMixin  # noqa: E402
 from anura.widgets.share_row import ShareRow  # noqa: E402
 
+# Register native types before Gtk.Builder parses GtkSourceView/GtkSourceBuffer.
+# Importing the introspection namespace alone leaves these types unregistered.
+GtkSource.init()
+
 
 @Gtk.Template(resource_path=f"{RESOURCE_PREFIX}/extracted_page.ui")
 class ExtractedPage(Adw.NavigationPage, SignalManagerMixin):

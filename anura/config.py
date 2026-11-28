@@ -70,6 +70,7 @@ def _get_tessdata_system_dir() -> str:
     # Scan in order of preference - first existing directory wins
     candidate_dirs = [
         "/app/share/tessdata",  # Flatpak
+        "/usr/share/tesseract-ocr/5/tessdata",  # Debian/Kali Tesseract 5
         "/usr/share/tesseract-ocr/tessdata",  # Debian/Ubuntu, Arch, Fedora
         "/usr/share/tesseract/tessdata",  # Alternative layout
         "/usr/share/tessdata",  # Alternative system path

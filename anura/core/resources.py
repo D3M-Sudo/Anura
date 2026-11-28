@@ -22,6 +22,7 @@ def load_gresource_bundle() -> bool:
         Path("/usr/share/anura/io.github.d3msudo.anura.gresource"),
         Path("/usr/local/share/anura/io.github.d3msudo.anura.gresource"),
         Path.home() / ".local" / "share" / "anura" / "io.github.d3msudo.anura.gresource",
+        Path(__file__).parent.parent.parent / "builddir" / "data" / "io.github.d3msudo.anura.gresource",
         Path(__file__).parent.parent.parent / "data" / "io.github.d3msudo.anura.gresource",
     ]
 

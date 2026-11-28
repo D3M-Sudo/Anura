@@ -277,14 +277,18 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
             if is_silent:
                 return SilentRunner(self, file_path).run()
             self.activate()
-            if self.props.active_window:
-                self.props.active_window.process_file(file_path)
+            # Wayland focus arrives asynchronously after present(). The newly
+            # created window exists even before active_window is populated.
+            win = self.props.active_window or next(iter(self.get_windows()), None)
+            if win:
+                win.process_file(file_path)
             return 0
 
         if not is_silent:
             self.activate()
-            if self.props.active_window:
-                self.props.active_window.open_image()
+            win = self.props.active_window or next(iter(self.get_windows()), None)
+            if win:
+                win.open_image()
             return 0
         return 1
 
