@@ -155,10 +155,10 @@ Valid levels: `TRACE`, `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL`
 ```bash
 sudo apt install meson gettext python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gtksource-5 \
     libgtksourceview-5-dev tesseract-ocr blueprint-compiler libportal-gtk4-dev libxml2-utils \
-    leptonica-progs liblibleptonica-dev
+    leptonica-progs libleptonica-dev gir1.2-notify-0.7 gir1.2-xdp-1.0 \
+    gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 python3-gst-1.0 \
+    gstreamer1.0-plugins-good gstreamer1.0-pulseaudio tesseract-ocr-eng
 ```
-
----
 
 ### Meson *(manual)*
 
@@ -167,13 +167,69 @@ git clone https://github.com/D3M-Sudo/Anura.git
 cd Anura
 
 # Setup and build using uv
+uv venv --python /usr/bin/python3 --system-site-packages .venv
 uv sync --dev
 uv run meson setup builddir
 uv run meson compile -C builddir
+bash build-aux/setup-gschema.sh
 
 # Run without installing
-GSETTINGS_SCHEMA_DIR=builddir/data python3 -m anura.main
+GSETTINGS_SCHEMA_DIR="$PWD/builddir" uv run python -c \
+    'import tomllib; from pathlib import Path; from anura.main import main; raise SystemExit(main(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]))'
 ```
+
+The venv uses the system Python so it can load the GTK bindings installed by
+`python3-gi`. The resource loader discovers the compiled bundle in
+`builddir/data`; no system-wide install or resource symlink is required.
+
+### Windows / WSLg: import a saved screenshot
+
+This workflow runs the **Linux source build**, not a Windows-native app or a
+Flatpak. It requires WSL2 with working WSLg, PowerShell 7 on Windows, and the
+source-build setup above inside the selected Linux distribution.
+
+WSLg can display Anura without providing a working XDG Screenshot portal.
+If capture reports `No such interface org.freedesktop.portal.Screenshot`, use
+Windows Snipping Tool to capture the Windows desktop and **save the image**
+as PNG or JPEG. The launcher does not capture the screen or read the clipboard.
+
+From Windows PowerShell, open the native image picker:
+
+```powershell
+$Launcher = '\\wsl.localhost\kali-linux\home\madmax10\Anura\build-aux\open-image.ps1'
+pwsh -STA -NoProfile -ExecutionPolicy Bypass -File $Launcher
+```
+
+Or import a specific saved image:
+
+```powershell
+pwsh -STA -NoProfile -ExecutionPolicy Bypass -File $Launcher `
+    -ImagePath 'C:\Users\wasam\Pictures\saved screenshot.png'
+```
+
+These paths are examples. The launcher's defaults are distribution `kali-linux`,
+Linux user `madmax10`, and source directory `/home/madmax10/Anura`. For another
+checkout, change `$Launcher` and pass the matching `-Distribution`, `-LinuxUser`,
+and `-SourceDirectory` arguments. For example:
+
+```powershell
+pwsh -STA -NoProfile -ExecutionPolicy Bypass -File $Launcher `
+    -Distribution 'Ubuntu' -LinuxUser 'alice' -SourceDirectory '/home/alice/Anura' `
+    -ImagePath 'C:\Users\alice\Pictures\saved screenshot.png'
+```
+
+The launcher converts the selected path with `wslpath` and passes it to Anura's
+existing `--file` OCR flow. Paths are forwarded as separate arguments, including
+spaces and punctuation. Extracted text appears in the built-in editor. Closing
+the picker without selecting a file does not launch Anura.
+
+`-STA` supports the Windows file picker. `-ExecutionPolicy Bypass` permits this
+unsigned local script for that PowerShell process only; it does not change the
+persistent execution policy. Review the script before running it.
+
+This workaround does **not** enable native WSL screen capture. The X11/scrot
+fallback is disabled while `WAYLAND_DISPLAY` is set, and installing `scrot`
+alone does not enable Windows-desktop capture.
 
 ---
 

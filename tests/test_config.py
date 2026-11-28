@@ -196,6 +196,14 @@ class TestGetTesseractConfig:
             assert "--oem 1" in config
 
 
+def test_debian_tesseract_model_directory(monkeypatch):
+    from anura.config import _get_tessdata_system_dir
+
+    monkeypatch.delenv("TESSDATA_PREFIX_SYSTEM", raising=False)
+    monkeypatch.setattr(Path, "is_dir", lambda path: str(path) == "/usr/share/tesseract-ocr/5/tessdata")
+    assert _get_tessdata_system_dir() == "/usr/share/tesseract-ocr/5/tessdata"
+
+
 class TestLogLevel:
     """Tests for LOG_LEVEL resolution from ANURA_LOG_LEVEL environment variable."""
 
