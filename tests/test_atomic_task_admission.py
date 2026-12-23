@@ -173,7 +173,7 @@ def test_reaper_retains_generation_when_worker_termination_is_unproven():
 
     assert generation.state is GenerationState.RETAINED
     assert generation.retained_reason == "executor shutdown requested; worker termination unproven"
-    assert generation.generation_id not in reaper._owned
+    assert reaper._owned[generation.generation_id] is generation
 
 
 def test_terminal_store_update_does_not_evict_another_tombstone():
