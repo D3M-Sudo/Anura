@@ -16,7 +16,7 @@ import uuid
 
 import gi
 
-# Set GTK version requirements before imports
+# Set the GTK version requirements before importing GI modules.
 gi.require_version("GLib", "2.0")
 gi.require_version("Gio", "2.0")
 
@@ -43,19 +43,19 @@ from anura.core.task_record import (  # noqa: E402
 )
 from anura.utils.singleton import get_instance  # noqa: E402
 
-# Lane used by callers that do not care about task kinds. Tasks in one lane
+# Use a default lane for callers that do not need task-specific lanes. Tasks in one lane
 # supersede each other; tasks in different lanes never do (#507).
 DEFAULT_LANE = "default"
 
-# Lanes used by the application: a new screenshot/OCR must not cancel a TTS
+# Keep application workloads in separate lanes so a new screenshot or OCR task cannot cancel TTS
 # generation, and a file cleanup must not cancel an OCR task.
 OCR_LANE = "ocr"
 TTS_LANE = "tts"
 CLEANUP_LANE = "cleanup"
-# Image decoding for a clipboard paste: its own lane so a new paste supersedes
+# Give clipboard image decoding its own lane so a new paste supersedes
 # the previous decode without touching OCR or TTS work (#581).
 CLIPBOARD_LANE = "clipboard"
-# History exports must not supersede OCR, TTS or clipboard work.
+# Keep history exports from superseding OCR, TTS, or clipboard work.
 EXPORT_LANE = "export"
 
 
@@ -133,7 +133,7 @@ class AtomicTaskManager:
         self._state_lock = threading.Lock()
         logger.debug("AtomicTaskManager: Initialized (lazy executors, per-lane slots)")
 
-        # Extended lifecycle tracking for task management.
+        # Initialize the extended task lifecycle tracking state.
         self._task_records: dict[str, TaskRecord] = {}
         self._reservations: dict[str, SubmissionReservation] = {}
         self._terminal_store = TerminalTaskStore()
@@ -145,7 +145,7 @@ class AtomicTaskManager:
         self._in_flight_count: int = 0
         self._last_shutdown_report: ShutdownReport | None = None
         self._init_lock = threading.Lock()
-        # Reaper for retained resource management.
+        # Initialize the reaper that manages retained resources.
         self._reaper = Reaper(owner=self, timeout=5.0)
 
     def _next_admission_seq(self) -> int:
@@ -753,15 +753,15 @@ class AtomicTaskManager:
     ) -> None:
         """Execute a task and marshal its outcome to the main thread."""
         try:
-            # Early check for cancellation
+            # Check for cancellation before executing the command.
             if cancellable.is_cancelled():
                 GLib.idle_add(self._handle_superseded, task_id, on_superseded)
                 return
 
-            # Execute the actual work
+            # Execute the command.
             result_data = command(*args, task_id=task_id) if pass_task_id else command(*args)
 
-            # Post-execution check for cancellation
+            # Check for cancellation again after command execution.
             if cancellable.is_cancelled():
                 with self._state_lock:
                     tr = self._task_records.get(task_id)
@@ -771,7 +771,7 @@ class AtomicTaskManager:
                 GLib.idle_add(self._handle_superseded, task_id, on_superseded)
                 return
 
-            # Update TaskRecord execution state.
+            # Update the task record's execution state.
             with self._state_lock:
                 task_record = self._task_records.get(task_id)
                 if task_record is not None:
@@ -780,7 +780,7 @@ class AtomicTaskManager:
                     task_record.completed_at = time.monotonic()
 
             result = AtomicTaskResult(task_id=task_id, lane=lane, data=result_data)
-            # Use GLib.Source-based dispatch instead of idle_add.
+            # Use GLib.Source-based dispatch instead of GLib.idle_add.
             tr = self._task_records.get(task_id)
             if tr is not None:
                 self._schedule_dispatch(tr, callback, errorback)
@@ -855,18 +855,18 @@ class AtomicTaskManager:
         Creates a GLib.idle_source_new, sets the callback, attaches to
         MainContext, and publishes the source ID under lock.
         """
-        # 1. Create Source outside lock
+        # Create the GLib source outside the lock.
         source = GLib.idle_source_new()
-        # 2. Set callback outside lock
+        # Set the source callback outside the lock.
         source.set_callback(self._dispatch_callback, (task_record, callback, errorback))
-        # 3. Attach to MainContext outside lock (returns source_id, 0 on failure)
+        # Attach the source to the main context outside the lock; attachment returns zero on failure.
         source_id = source.attach(GLib.MainContext.default())
-        # 4. Publish ID under lock
+        # Publish the source ID under the lock.
         with self._state_lock:
             task_record.dispatch_source_id = source_id
             task_record.callback_reservation.state = CallbackState.QUEUED
             if source_id == 0:
-                # Attach failed: context destroyed
+                # Handle attachment failure when the main context has been destroyed.
                 task_record.callback_reservation.state = CallbackState.FAILED
                 task_record.delivery = DeliveryState.DELIVERY_FAILED
 
@@ -911,7 +911,7 @@ class AtomicTaskManager:
                 task_record.delivery = DeliveryState.DELIVERY_FAILED
                 self._failed_callbacks_count = getattr(self, "_failed_callbacks_count", 0) + 1
 
-        # Cleanup: source is single-shot (returns SOURCE_REMOVE), auto-destroyed
+        # The single-shot source returns SOURCE_REMOVE and is destroyed automatically.
         with self._state_lock:
             task_record.dispatch_source_id = None
             task_record.callback_reservation.state = CallbackState.COMPLETED
@@ -928,22 +928,22 @@ class AtomicTaskManager:
             task_record = self._task_records.get(task_id)
             if task_record is None:
                 return
-            # Determine execution state
+            # Determine the task execution state.
             task_record.execution = self._determine_execution(future)
             task_record.completed_at = time.monotonic()
-            # Reserve callback via CAS
+            # Reserve callback delivery with a compare-and-swap transition.
             if task_record.callback_reservation.state != CallbackState.NOT_RESERVED:
-                # Already reserved or terminal
+                # The callback is already reserved or has reached a terminal state.
                 return
             task_record.callback_reservation.state = CallbackState.RESERVED
             task_record.callback_reservation.reserved_by = threading.get_ident()
 
-        # Schedule dispatch outside lock
+        # Schedule callback dispatch outside the lock.
         self._schedule_dispatch(task_record, task_record.callback, task_record.errorback)
 
     def is_cancelled(self, task_id: str) -> bool:
         """Check if a specific task ID has been cancelled or invalidated."""
-        # 1. Check shared map for isolated processes.
+        # Check the shared cancellation map for isolated processes.
         # This map is shared between the main process and the worker process via a Manager.
         if (
             hasattr(self, "_isolated_cancellation_map")
@@ -954,12 +954,12 @@ class AtomicTaskManager:
             # This is critical for worker processes where _current_task_id is always None.
             return self._isolated_cancellation_map.get(task_id, False)
 
-        # 2. Check every lane for the task id.
+        # Check every lane for the task identifier.
         with self._state_lock:
             for state in self._lanes.values():
                 if state.task_id == task_id:
                     return state.cancellable.is_cancelled()
-            # Not the current task of any lane: superseded, or never existed.
+            # The task is not current in any lane, so it was superseded or never existed.
             return True
 
     def _current_lane_task_id(self, lane: str) -> str | None:
