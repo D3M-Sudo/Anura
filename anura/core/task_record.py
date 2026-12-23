@@ -15,12 +15,12 @@ because its state evolves; SubmissionReservation is mutable during submission).
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass, field
 import enum
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
 try:
