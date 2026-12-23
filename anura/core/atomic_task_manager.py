@@ -380,7 +380,7 @@ class AtomicTaskManager:
             self._in_flight_count += 1
 
             current_cancellable = Gio.Cancellable.new()
-            reservation._cancellable = current_cancellable
+            reservation.cancellable = current_cancellable
             task_record = TaskRecord(
                 task_id=new_task_id,
                 lane=lane,
@@ -538,7 +538,7 @@ class AtomicTaskManager:
             self._in_flight_count += 1
 
             current_cancellable = Gio.Cancellable.new()
-            reservation._cancellable = current_cancellable
+            reservation.cancellable = current_cancellable
             task_record = TaskRecord(
                 task_id=new_task_id,
                 lane=lane,
