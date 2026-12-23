@@ -69,7 +69,12 @@ def test_admission_and_submit_are_serialized_against_shutdown():
     closer.start()
     assert shutdown_started.wait(timeout=3)
 
-    # The submit is still inside the manager's admission critical section.
+    # Prove the submit call still owns the admission lock; this avoids relying
+    # on thread scheduling to infer that shutdown is blocked behind it.
+    acquired = manager._state_lock.acquire(timeout=0.05)
+    assert not acquired
+    if acquired:
+        manager._state_lock.release()
     assert manager._manager_state is ManagerState.RUNNING
     executor.release.set()
     worker.join(timeout=3)
