@@ -155,8 +155,10 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
         from anura.core.atomic_task_manager import get_atomic_manager
 
         report = get_atomic_manager().shutdown()
-        logger.debug(f"AtomicTaskManager shutdown report: outcome={report.outcome}, "
-                    f"unresolved={report.unresolved_submissions}, retained={len(report.retained_generations)}")
+        logger.debug(
+            f"AtomicTaskManager shutdown report: outcome={report.outcome}, "
+            f"unresolved={report.unresolved_submissions}, retained={len(report.retained_generations)}"
+        )
 
         Adw.Application.do_shutdown(self)
 
