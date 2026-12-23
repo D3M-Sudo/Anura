@@ -3,16 +3,16 @@
 #
 # SPDX-License-Identifier: MIT
 
-from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
 import multiprocessing
 import multiprocessing.managers
 import threading
 import time
 import traceback
-from typing import Any
 import uuid
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from typing import Any
 
 import gi
 
@@ -41,7 +41,6 @@ from anura.core.task_record import (  # noqa: E402
     TaskRecord,
     TerminalTaskStore,
 )
-
 from anura.utils.singleton import get_instance  # noqa: E402
 
 # Lane used by callers that do not care about task kinds. Tasks in one lane
