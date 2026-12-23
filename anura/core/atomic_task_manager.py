@@ -426,11 +426,9 @@ class AtomicTaskManager:
 
             reservation.state = SubmissionState.ACCEPTED
             reservation.executor_ref = executor
-            reservation.future = future
             task_record.admission = AdmissionState.ACCEPTED
             task_record.submission = SubmissionState.ACCEPTED
             task_record.execution = ExecutionState.QUEUED
-            task_record.future = future
             task_record.submitted_at = time.monotonic()
             self._commit_supersession(lane, new_task_id, admission_seq)
             owns_lane = self._lanes.get(lane) is not None and self._lanes[lane].task_id == new_task_id
@@ -590,11 +588,9 @@ class AtomicTaskManager:
                 return new_task_id
 
             reservation.state = SubmissionState.ACCEPTED
-            reservation.future = future
             task_record.admission = AdmissionState.ACCEPTED
             task_record.submission = SubmissionState.ACCEPTED
             task_record.execution = ExecutionState.QUEUED
-            task_record.future = future
             task_record.submitted_at = time.monotonic()
             self._commit_supersession(lane, new_task_id, admission_seq)
             self._transfer_to_reconciler(reservation)
