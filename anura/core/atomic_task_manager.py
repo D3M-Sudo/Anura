@@ -9,6 +9,7 @@ from concurrent.futures.process import BrokenProcessPool
 import multiprocessing
 import multiprocessing.managers
 import threading
+import time
 import traceback
 from typing import Any
 import uuid
@@ -175,21 +176,20 @@ class AtomicTaskManager:
         """
         committed_version = self._committed_versions.get(lane, 0) + 1
 
-        # Check if a more recent request has already been admitted
+        # Admission order, not submit completion order, determines lane ownership.
+        # An older accepted submission must never replace a newer admission.
         if admission_seq < self._latest_admitted_seq.get(lane, 0):
-            # Older request accepted late: do NOT supersede
-            self._committed_versions[lane] = committed_version
-            # Still commit the lane slot (without cancelling previous)
             reservation = self._reservations.get(task_id)
             cancellable = getattr(reservation, "_cancellable", None) if reservation else None
-            if cancellable is None:
-                cancellable = Gio.Cancellable.new()
-            self._lanes[lane] = _Lane(task_id, cancellable)
-            # Note: do NOT cancel previous task
+            if cancellable is not None and not cancellable.is_cancelled():
+                cancellable.cancel()
+            task_record = self._task_records.get(task_id)
+            if task_record is not None:
+                task_record.delivery = DeliveryState.SUPERSEDED
+                task_record.cancellation = CancellationState.CANCEL_REQUESTED
             return
 
         self._committed_versions[lane] = committed_version
-        self._latest_admitted_seq[lane] = admission_seq
 
         # Supersede previous task
         previous = self._lanes.get(lane)
@@ -342,25 +342,21 @@ class AtomicTaskManager:
         lane: str = DEFAULT_LANE,
         on_superseded: Callable[[str], None] | None = None,
     ) -> str:
-        """
-        Executes a command in a separate process, superseding the previous task
-        **of the same lane**. Use this for CPU-bound tasks like Tesseract to
-        bypass the GIL.
-
-        Args:
-            lane: Task kind. Tasks in other lanes are left untouched (#507).
-            on_superseded: Called with the task id when this task is replaced by
-                a newer one in the same lane, instead of dropping the result
-                silently.
-        """
+        """Submit process-isolated work and supersede only after acceptance."""
         new_task_id = str(uuid.uuid4())
+        future = None
+        executor = None
+        shared_map = None
+        old_task_id = None
 
-        # Admission sequence.
-        admission_seq = self._next_admission_seq()
-
+        # Keep admission, executor selection, submit and lane commit in one
+        # critical section. shutdown() therefore cannot detach the executor
+        # between admission and submit, and a failed submit cannot cancel the
+        # previously committed lane owner.
         with self._state_lock:
-            # Check shutdown state
-            if self._manager_state in (ManagerState.SHUTTING_DOWN, ManagerState.SHUTDOWN):
+            admission_seq = self._next_admission_seq()
+            self._latest_admitted_seq[lane] = admission_seq
+            if self._manager_state is not ManagerState.RUNNING:
                 reservation = SubmissionReservation(
                     task_id=new_task_id,
                     lane=lane,
@@ -373,30 +369,26 @@ class AtomicTaskManager:
                 self._terminal_store.add(new_task_id, lane, "rejected", "admission_closed")
                 return new_task_id
 
-            # Admission open: reserve
             reservation = SubmissionReservation(
                 task_id=new_task_id,
                 lane=lane,
                 admission_seq=admission_seq,
-                state=SubmissionState.RESERVED,
+                state=SubmissionState.SUBMITTING,
                 reconciliation=ReconciliationState.PENDING,
                 expected_executor="process",
             )
             self._reservations[new_task_id] = reservation
             self._in_flight_count += 1
 
-            current_cancellable, old_task_id = self._begin_lane_locked(lane, new_task_id)
-            self._ensure_process_executor_locked()
-            shared_map = self._isolated_cancellation_map
-
-            # Create TaskRecord
+            current_cancellable = Gio.Cancellable.new()
+            reservation._cancellable = current_cancellable
             task_record = TaskRecord(
                 task_id=new_task_id,
                 lane=lane,
                 admission_seq=admission_seq,
                 admission=AdmissionState.RESERVED,
-                submission=SubmissionState.RESERVED,
-                execution=ExecutionState.RESERVED,
+                submission=SubmissionState.SUBMITTING,
+                execution=ExecutionState.SUBMITTING,
                 callback=callback,
                 errorback=errorback,
                 on_superseded=on_superseded,
@@ -404,37 +396,68 @@ class AtomicTaskManager:
             )
             self._task_records[new_task_id] = task_record
 
-        # We use setdefault for the new task to ensure we don't overwrite a cancellation
-        # from a very fast subsequent execute_isolated call.
-        if shared_map is not None:
-            shared_map.setdefault(new_task_id, False)
-            if old_task_id:
-                shared_map[old_task_id] = True
+            try:
+                executor = self._ensure_process_executor_locked()
+                shared_map = self._isolated_cancellation_map
+                if shared_map is None:
+                    raise RuntimeError("Process cancellation channel is unavailable")
+                shared_map[new_task_id] = False
+                previous = self._lanes.get(lane)
+                old_task_id = previous.task_id if previous is not None else None
+                future = executor.submit(
+                    _isolated_process_worker, command, args, new_task_id, shared_map
+                )
+            except Exception as exc:
+                reservation.state = SubmissionState.FAILED_SUBMIT
+                reservation.error = exc
+                task_record.admission = AdmissionState.REJECTED
+                task_record.submission = SubmissionState.FAILED_SUBMIT
+                task_record.execution = ExecutionState.EXECUTION_FAILED
+                task_record.error = exc
+                task_record.completed_at = time.monotonic()
+                if shared_map is not None:
+                    try:
+                        shared_map.pop(new_task_id, None)
+                    except (KeyError, BrokenProcessPool, RuntimeError, OSError):
+                        pass
+                self._transfer_to_reconciler(reservation)
+                logger.exception("AtomicTaskManager: isolated task submission failed")
+                return new_task_id
 
-        if old_task_id:
-            logger.debug(f"AtomicTaskManager: lane '{lane}' supersedes {old_task_id}")
+            reservation.state = SubmissionState.ACCEPTED
+            reservation.executor_ref = executor
+            reservation.future = future
+            task_record.admission = AdmissionState.ACCEPTED
+            task_record.submission = SubmissionState.ACCEPTED
+            task_record.execution = ExecutionState.QUEUED
+            task_record.future = future
+            task_record.submitted_at = time.monotonic()
+            self._commit_supersession(lane, new_task_id, admission_seq)
+            owns_lane = self._lanes.get(lane) is not None and self._lanes[lane].task_id == new_task_id
+            if old_task_id and owns_lane:
+                try:
+                    shared_map[old_task_id] = True
+                except (BrokenProcessPool, RuntimeError, OSError):
+                    logger.warning("AtomicTaskManager: unable to propagate supersession to isolated worker")
+            if not owns_lane:
+                current_cancellable.cancel()
+                try:
+                    shared_map[new_task_id] = True
+                except (BrokenProcessPool, RuntimeError, OSError):
+                    logger.warning("AtomicTaskManager: unable to cancel stale isolated submission")
+            self._transfer_to_reconciler(reservation)
 
-        logger.debug(f"AtomicTaskManager: Enqueuing isolated process task {new_task_id} (lane={lane})")
-
-        with self._state_lock:
-            reservation.state = SubmissionState.SUBMITTING
-            reservation.executor_ref = self._process_executor
-            task_record.submission = SubmissionState.SUBMITTING
-
-        def result_wrapper(future):
-            # This runs in the ThreadPoolExecutor (main process) to handle the callback
+        def result_wrapper(done_future):
             try:
                 if current_cancellable.is_cancelled():
                     GLib.idle_add(self._handle_superseded, new_task_id, on_superseded)
                     return
 
-                result_data = future.result()
-
+                result_data = done_future.result()
                 if current_cancellable.is_cancelled():
                     GLib.idle_add(self._handle_superseded, new_task_id, on_superseded)
                     return
 
-# Update TaskRecord.
                 with self._state_lock:
                     tr = self._task_records.get(new_task_id)
                     if tr is not None:
@@ -444,54 +467,39 @@ class AtomicTaskManager:
 
                 result = AtomicTaskResult(task_id=new_task_id, lane=lane, data=result_data)
                 GLib.idle_add(self._handle_success, result, callback, on_superseded)
-
-            except BrokenProcessPool as e:
+            except BrokenProcessPool as exc:
                 self._handle_broken_pool(executor)
                 tb_str = traceback.format_exc()
                 with self._state_lock:
                     tr = self._task_records.get(new_task_id)
                     if tr is not None:
                         tr.execution = ExecutionState.EXECUTION_FAILED
-                        tr.error = e
+                        tr.error = exc
                         tr.traceback_str = tb_str
                         tr.completed_at = time.monotonic()
-                result = AtomicTaskResult(task_id=new_task_id, lane=lane, error=e, traceback_str=tb_str)
+                result = AtomicTaskResult(task_id=new_task_id, lane=lane, error=exc, traceback_str=tb_str)
                 GLib.idle_add(self._handle_error, result, errorback, on_superseded)
-
-            except Exception as e:
+            except Exception as exc:
                 tb_str = traceback.format_exc()
                 with self._state_lock:
                     tr = self._task_records.get(new_task_id)
                     if tr is not None:
                         tr.execution = ExecutionState.EXECUTION_FAILED
-                        tr.error = e
+                        tr.error = exc
                         tr.traceback_str = tb_str
                         tr.completed_at = time.monotonic()
-                result = AtomicTaskResult(task_id=new_task_id, lane=lane, error=e, traceback_str=tb_str)
+                result = AtomicTaskResult(task_id=new_task_id, lane=lane, error=exc, traceback_str=tb_str)
                 GLib.idle_add(self._handle_error, result, errorback, on_superseded)
             finally:
-                # Cleanup the shared map to prevent memory leaks
+                try:
+                    shared_map.pop(new_task_id, None)
+                except (BrokenProcessPool, RuntimeError, OSError):
+                    pass
                 with self._state_lock:
-                    if self._isolated_cancellation_map is not None:
-                        self._isolated_cancellation_map.pop(new_task_id, None)
-                # One-shot reconciliation.
-                with self._state_lock:
-                    reservation.state = SubmissionState.ACCEPTED
                     self._transfer_to_reconciler(reservation)
 
-        # Submit to process pool, then attach result handler.
-        executor = self._get_process_executor()
-        future = executor.submit(_isolated_process_worker, command, args, new_task_id, shared_map)
-        with self._state_lock:
-            reservation.state = SubmissionState.ACCEPTED
-            task_record.admission = AdmissionState.ACCEPTED
-            task_record.submission = SubmissionState.ACCEPTED
-            task_record.execution = ExecutionState.QUEUED
-            task_record.committed_version = self._committed_versions.get(lane, 0)
-            self._commit_supersession(lane, new_task_id, admission_seq)
-            self._transfer_to_reconciler(reservation)
         future.add_done_callback(result_wrapper)
-
+        logger.debug(f"AtomicTaskManager: Enqueued isolated task {new_task_id} (lane={lane})")
         return new_task_id
 
     def execute(
@@ -504,32 +512,13 @@ class AtomicTaskManager:
         lane: str = DEFAULT_LANE,
         on_superseded: Callable[[str], None] | None = None,
     ) -> str:
-        """
-        Executes a command on the thread pool, superseding the previous task
-        **of the same lane**.
-
-        Args:
-            command: The function to execute.
-            args: Arguments for the command.
-            callback: Function to call on the main thread upon success.
-            errorback: Function to call on the main thread upon failure.
-            pass_task_id: Whether to pass the task_id as the last argument to the command.
-            lane: Task kind. Tasks in other lanes are left untouched (#507).
-            on_superseded: Called with the task id when a newer task in the same
-                lane replaces this one, instead of dropping the result silently.
-
-        Returns:
-            str: The new Task ID.
-        """
+        """Submit thread work atomically with respect to shutdown and lane commit."""
         new_task_id = str(uuid.uuid4())
 
-        # Admission sequence for latest-wins.
-        admission_seq = self._next_admission_seq()
-
         with self._state_lock:
-            # Check shutdown state
-            if self._manager_state in (ManagerState.SHUTTING_DOWN, ManagerState.SHUTDOWN):
-                # Admission closed: reject
+            admission_seq = self._next_admission_seq()
+            self._latest_admitted_seq[lane] = admission_seq
+            if self._manager_state is not ManagerState.RUNNING:
                 reservation = SubmissionReservation(
                     task_id=new_task_id,
                     lane=lane,
@@ -542,81 +531,75 @@ class AtomicTaskManager:
                 self._terminal_store.add(new_task_id, lane, "rejected", "admission_closed")
                 return new_task_id
 
-            # Admission open: reserve
             reservation = SubmissionReservation(
                 task_id=new_task_id,
                 lane=lane,
                 admission_seq=admission_seq,
-                state=SubmissionState.RESERVED,
+                state=SubmissionState.SUBMITTING,
                 reconciliation=ReconciliationState.PENDING,
                 expected_executor="thread",
             )
             self._reservations[new_task_id] = reservation
             self._in_flight_count += 1
 
-            # Create TaskRecord early (so _run_task can find it)
+            current_cancellable = Gio.Cancellable.new()
+            reservation._cancellable = current_cancellable
             task_record = TaskRecord(
                 task_id=new_task_id,
                 lane=lane,
                 admission_seq=admission_seq,
                 admission=AdmissionState.RESERVED,
-                submission=SubmissionState.RESERVED,
-                execution=ExecutionState.RESERVED,
+                submission=SubmissionState.SUBMITTING,
+                execution=ExecutionState.SUBMITTING,
                 callback=callback,
                 errorback=errorback,
                 on_superseded=on_superseded,
+                cancellable=current_cancellable,
             )
             self._task_records[new_task_id] = task_record
 
-            # Create cancellable for new task (do NOT supersede yet)
-            current_cancellable = Gio.Cancellable.new()
-            reservation.executor_ref = None
-            # Store cancellable in reservation for later use
-            reservation._cancellable = current_cancellable
-            task_record.cancellable = current_cancellable
+            executor = self._executor
+            if executor is None:
+                executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="AnuraAtomicWorker")
+                self._executor = executor
+            reservation.executor_ref = executor
 
-        logger.debug(f"AtomicTaskManager: Enqueuing task {new_task_id} (lane={lane})")
-
-        # Transition to SUBMITTING (outside lock).
-        with self._state_lock:
-            reservation.state = SubmissionState.SUBMITTING
-            reservation.executor_ref = self._executor
-
-        try:
-            self._get_executor().submit(
-                self._run_task,
-                command,
-                args,
-                new_task_id,
-                lane,
-                current_cancellable,
-                callback,
-                errorback,
-                on_superseded,
-                pass_task_id,
-            )
-        except Exception as e:
-            with self._state_lock:
+            try:
+                future = executor.submit(
+                    self._run_task,
+                    command,
+                    args,
+                    new_task_id,
+                    lane,
+                    current_cancellable,
+                    callback,
+                    errorback,
+                    on_superseded,
+                    pass_task_id,
+                )
+            except Exception as exc:
                 reservation.state = SubmissionState.FAILED_SUBMIT
-                reservation.error = e
+                reservation.error = exc
+                task_record.admission = AdmissionState.REJECTED
+                task_record.submission = SubmissionState.FAILED_SUBMIT
+                task_record.execution = ExecutionState.EXECUTION_FAILED
+                task_record.error = exc
+                task_record.completed_at = time.monotonic()
                 self._transfer_to_reconciler(reservation)
-            return new_task_id
+                logger.exception("AtomicTaskManager: thread task submission failed")
+                return new_task_id
 
-        # Publish result (under lock).
-        with self._state_lock:
             reservation.state = SubmissionState.ACCEPTED
-            # Commit supersession (only after ACCEPTED)
+            reservation.future = future
+            task_record.admission = AdmissionState.ACCEPTED
+            task_record.submission = SubmissionState.ACCEPTED
+            task_record.execution = ExecutionState.QUEUED
+            task_record.future = future
+            task_record.submitted_at = time.monotonic()
             self._commit_supersession(lane, new_task_id, admission_seq)
-            # Update TaskRecord (created in FASE 1)
-            task_record = self._task_records.get(new_task_id)
-            if task_record is not None:
-                task_record.admission = AdmissionState.ACCEPTED
-                task_record.submission = SubmissionState.ACCEPTED
-                task_record.execution = ExecutionState.QUEUED
-                task_record.committed_version = self._committed_versions.get(lane, 0)
-            # Transfer to reconciler (one-shot)
             self._transfer_to_reconciler(reservation)
 
+        logger.debug(f"AtomicTaskManager: Enqueued task {new_task_id} (lane={lane})")
         return new_task_id
 
     def execute_daemon(
@@ -637,10 +620,9 @@ class AtomicTaskManager:
         """
         new_task_id = str(uuid.uuid4())
 
-        # Admission sequence.
-        admission_seq = self._next_admission_seq()
-
         with self._state_lock:
+            admission_seq = self._next_admission_seq()
+            self._latest_admitted_seq[lane] = admission_seq
             # Check shutdown state
             if self._manager_state in (ManagerState.SHUTTING_DOWN, ManagerState.SHUTDOWN):
                 reservation = SubmissionReservation(
@@ -695,7 +677,10 @@ class AtomicTaskManager:
                 name=f"AnuraDaemonTask-{lane}",
                 daemon=True,
             )
-            thread.start()
+            with self._state_lock:
+                if self._manager_state is not ManagerState.RUNNING:
+                    raise RuntimeError("Task admission closed during daemon submission")
+                thread.start()
         except Exception as e:
             with self._state_lock:
                 reservation.state = SubmissionState.FAILED_SUBMIT
