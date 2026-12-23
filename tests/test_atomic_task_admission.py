@@ -135,7 +135,6 @@ def test_stale_accepted_submission_cannot_take_lane_ownership():
     manager.shutdown()
 
 
-
 def test_dispatch_uses_default_errorback_when_none_is_supplied(monkeypatch):
     manager = AtomicTaskManager()
     task_id = "failed-task"
