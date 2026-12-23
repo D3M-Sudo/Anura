@@ -84,12 +84,12 @@ class Reaper:
                     self._teardown_one(gen)
                 except Exception as exc:
                     logger.debug(f"Reaper: teardown failed for {gen_id}: {exc}")
-                    # Mark as retained
+                    # Mark the generation as retained.
                     if hasattr(gen, "state"):
                         gen.state = GenerationState.RETAINED
                     if hasattr(gen, "retained_reason"):
                         gen.retained_reason = str(exc)
-            # Sleep briefly between cycles
+            # Pause briefly before the next teardown cycle.
             time.sleep(0.5)
 
     def _teardown_one(self, gen: PoolGeneration) -> None:
@@ -97,12 +97,12 @@ class Reaper:
         if gen.state != GenerationState.DRAINING:
             return
         gen.state = GenerationState.TERMINATING
-        # Let teardown failures propagate to _run(), which records the
+        # Allow teardown failures to propagate to _run(), which records the
         # generation as RETAINED with the failure reason. Do not mark a
         # partially released generation as TERMINATED.
         if gen.executor is not None:
             gen.executor.shutdown(wait=False, cancel_futures=True)
-            # shutdown(wait=False) only requests shutdown; it does not prove
+            # Calling shutdown(wait=False) only requests shutdown; it does not prove
             # that already-running worker threads have terminated.
             gen.state = GenerationState.RETAINED
             gen.retained_reason = "executor shutdown requested; worker termination unproven"
