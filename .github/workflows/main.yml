@@ -111,7 +111,7 @@ jobs:
     name: GTK Integration Tests
     runs-on: ubuntu-24.04
     needs: python-quality
-    # Robustness: prevent job from hanging indefinitely
+    # Set a timeout so the job cannot hang indefinitely.
     timeout-minutes: 15
     # XDG_RUNTIME_DIR is required by weston to create its Wayland socket.
     # Setting it at the job level makes it available to every step.
@@ -344,9 +344,9 @@ jobs:
           fi
           echo "✓ Found $UI_COUNT .ui file(s)"
           MISSING=0
-          # Use python for robust regex matching of .ui files in gresource.xml
+          # Use Python for robust regular-expression matching of .ui files in gresource.xml.
           for file in $(python3 -c "import re; xml = open('$GRESOURCE_XML').read(); print('\n'.join(re.findall(r'<file[^>]*>([^<]+\.ui)</file>', xml)))"); do
-            # Strip potential ui/ prefix if present in gresource.xml
+            # Remove a possible ui/ prefix from the gresource.xml entry.
             clean_file=$(echo "$file" | sed 's|^ui/||')
             if ! echo "$UI_FILES" | grep -q "/$clean_file$"; then
               echo "✗ Missing: $clean_file"
@@ -362,7 +362,7 @@ jobs:
       - name: Smoke Test - Headless Runtime
         run: |
           echo "=== Installing bundle for smoke test ==="
-          # Use --no-pull to avoid attempting to contact flathub during bundle install
+          # Use --no-pull to avoid contacting Flathub during bundle installation.
           flatpak install --user --noninteractive --no-pull --bundle "io.github.d3m_sudo.anura-${{ matrix.variant.arch }}.flatpak"
           APP_REF="$(flatpak info --user --show-ref io.github.d3m_sudo.anura)"
           APP_ARCH="$(printf '%s' "$APP_REF" | cut -d/ -f3)"
