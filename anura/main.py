@@ -314,13 +314,21 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
                 priority="high",
             )
 
-        # Handle URL Clipboard (respecting global autocopy or explicit request)
+        # Handle URL clipboard requests according to global autocopy or explicit user intent.
         if self.settings.get_boolean("autocopy") or copy_requested:
             get_clipboard_service().set(url)
             if win and not auto_open:
                 win.show_toast(_("URL copied to clipboard"))
 
     def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        """Handle command-line options for the application.
+
+        Args:
+            command_line: Application command-line invocation to process.
+
+        Returns:
+            Exit status for the requested command.
+        """
         options_dict = command_line.get_options_dict()
         # A G_OPTION_ARG_FILENAME option is a bytestring ('ay'): unpack() turns it into a
         # list of ints, which Path() rejects with a TypeError. Read it before end() empties
@@ -385,12 +393,16 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
         return False, None, "Backend not initialized", None, ""
 
     def _get_release_notes(self) -> str:
-        """Get release notes from generated _release_notes module.
+        """Get release notes from the generated _release_notes module.
 
         Adw.AboutDialog parses the value as AppStream/Pango markup and rejects
         bare text (libxml: "The document must start with an element"). Wrap any
-        non-element-leading content in <p> as a safety net so the Novità window
-        always opens, even with stale or empty release notes.
+        content that does not start with an element in a paragraph as a
+        fallback so the What's New window opens even when release notes are
+        stale or empty.
+
+        Returns:
+            Release notes formatted as AppStream/Pango markup.
         """
         notes: str | None = None
         try:
@@ -405,7 +417,7 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
 
         stripped = notes.lstrip()
         if not stripped.startswith("<"):
-            # Bare text — wrap so libxml accepts it as a valid document
+            # Wrap bare text so libxml accepts it as a valid document.
             notes = f"<p>{html.escape(notes)}</p>"
         return notes
 
@@ -488,7 +500,7 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
             # connected in _setup_window_signals.
             return
 
-        # Headless/Silent mode: perform direct dispatching
+        # Dispatch the result directly in headless or silent mode.
         from anura.models.ocr import OcrResult
         from anura.services.result_dispatcher import get_result_dispatcher
 
