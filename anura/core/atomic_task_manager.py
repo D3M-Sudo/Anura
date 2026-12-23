@@ -162,9 +162,7 @@ class AtomicTaskManager:
             self._in_flight_count -= 1
         # Record in terminal store if terminal
         if reservation.state in (SubmissionState.REJECTED, SubmissionState.FAILED_SUBMIT):
-            self._terminal_store.add(
-                reservation.task_id, reservation.lane, reservation.state.value, "reconciled"
-            )
+            self._terminal_store.add(reservation.task_id, reservation.lane, reservation.state.value, "reconciled")
 
     def _commit_supersession(self, lane: str, task_id: str, admission_seq: int) -> None:
         """Commit supersession only after ACCEPTED. Uses monotonic admission_seq.
@@ -405,9 +403,7 @@ class AtomicTaskManager:
                 shared_map[new_task_id] = False
                 previous = self._lanes.get(lane)
                 old_task_id = previous.task_id if previous is not None else None
-                future = executor.submit(
-                    _isolated_process_worker, command, args, new_task_id, shared_map
-                )
+                future = executor.submit(_isolated_process_worker, command, args, new_task_id, shared_map)
             except Exception as exc:
                 reservation.state = SubmissionState.FAILED_SUBMIT
                 reservation.error = exc
@@ -1084,24 +1080,19 @@ class AtomicTaskManager:
 
         # Reconcile all pending reservations.
         with self._state_lock:
-            pending = [
-                r for r in self._reservations.values()
-                if r.reconciliation != ReconciliationState.RECONCILED
-            ]
-            report.rejected_submissions = sum(
-                1 for r in pending if r.state == SubmissionState.REJECTED
-            )
+            pending = [r for r in self._reservations.values() if r.reconciliation != ReconciliationState.RECONCILED]
+            report.rejected_submissions = sum(1 for r in pending if r.state == SubmissionState.REJECTED)
             report.unresolved_submissions = sum(
                 1 for r in pending if r.state in (SubmissionState.RESERVED, SubmissionState.SUBMITTING)
             )
             report.active_futures = sum(
-                1 for r in self._reservations.values()
-                if r.future is not None and not r.future.done()
+                1 for r in self._reservations.values() if r.future is not None and not r.future.done()
             )
             report.pending_tasks = len(pending)
             # Count daemon pending (tasks submitted via execute_daemon)
             report.daemon_pending = sum(
-                1 for r in self._reservations.values()
+                1
+                for r in self._reservations.values()
                 if r.expected_executor == "daemon"
                 and r.reconciliation == ReconciliationState.RECONCILED
                 and r.state == SubmissionState.ACCEPTED
