@@ -3,16 +3,16 @@
 #
 # SPDX-License-Identifier: MIT
 
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import multiprocessing
 import multiprocessing.managers
 import threading
 import time
 import traceback
-import uuid
-from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
 from typing import Any
+import uuid
 
 import gi
 
@@ -23,9 +23,6 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 from loguru import logger  # noqa: E402
 
-from anura.utils.singleton import get_instance  # noqa: E402
-
-# Task lifecycle data model (ANURA-TS-001 Phase 1)
 from anura.core.task_record import (  # noqa: E402
     AdmissionState,
     CallbackState,
@@ -35,12 +32,12 @@ from anura.core.task_record import (  # noqa: E402
     GenerationState,
     ManagerState,
     PoolGeneration,
+    Reaper,
     ReconciliationState,
     ShutdownOutcome,
     ShutdownReport,
     SubmissionReservation,
     SubmissionState,
-    Reaper,
     TaskRecord,
     TerminalTaskStore,
 )
