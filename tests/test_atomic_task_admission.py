@@ -39,7 +39,6 @@ class BlockingExecutor:
         return None
 
 
-
 class AcceptingExecutor:
     def submit(self, *args, **kwargs):
         return Future()
@@ -152,7 +151,6 @@ def test_isolated_submit_failure_preserves_previous_lane_owner(monkeypatch):
     assert reservation.reconciliation is ReconciliationState.RECONCILED
     assert new_id not in manager._isolated_cancellation_map
     manager.shutdown()
-
 
 
 def test_concurrent_thread_admissions_commit_in_serialized_order():
