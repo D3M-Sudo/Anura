@@ -61,9 +61,7 @@ class Reaper:
         if self._running:
             return
         self._running = True
-        self._thread = threading.Thread(
-            target=self._run, name="AnuraReaper", daemon=True
-        )
+        self._thread = threading.Thread(target=self._run, name="AnuraReaper", daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
