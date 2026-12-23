@@ -95,6 +95,11 @@ class Reaper:
         # partially released generation as TERMINATED.
         if gen.executor is not None:
             gen.executor.shutdown(wait=False, cancel_futures=True)
+            # shutdown(wait=False) only requests shutdown; it does not prove
+            # that already-running worker threads have terminated.
+            gen.state = GenerationState.RETAINED
+            gen.retained_reason = "executor shutdown requested; worker termination unproven"
+            return
         if gen.process_manager is not None:
             gen.process_manager.shutdown()
         gen.state = GenerationState.TERMINATED
@@ -370,8 +375,8 @@ class TerminalTaskStore:
     def add(self, task_id: str, lane: str, final_state: str, reason: str = "") -> None:
         with self._lock:
             self._cleanup_expired()
-            if len(self._entries) >= self.max_entries:
-                # FIFO eviction
+            if len(self._entries) >= self.max_entries and task_id not in self._entries:
+                # FIFO eviction only when adding a new key.
                 oldest = min(self._entries, key=lambda k: self._entries[k]["timestamp"])
                 del self._entries[oldest]
             self._entries[task_id] = {
