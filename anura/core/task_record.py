@@ -23,12 +23,15 @@ import time
 from typing import Any
 import uuid
 
+logger: Any
 try:
-    from loguru import logger
+    from loguru import logger as _loguru_logger
 except ImportError:
     import logging
 
     logger = logging.getLogger(__name__)
+else:
+    logger = _loguru_logger
 
 
 # ---------------------------------------------------------------------------
