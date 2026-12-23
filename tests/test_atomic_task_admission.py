@@ -14,9 +14,13 @@ from anura.core.task_record import (
     AdmissionState,
     DeliveryState,
     ExecutionState,
+    GenerationState,
     ManagerState,
+    PoolGeneration,
+    Reaper,
     ReconciliationState,
     SubmissionReservation,
+    TerminalTaskStore,
     SubmissionState,
     TaskRecord,
 )
@@ -110,7 +114,7 @@ def test_stale_accepted_submission_cannot_take_lane_ownership():
         admission_seq=1,
         state=SubmissionState.ACCEPTED,
     )
-    manager._reservations[stale_id]._cancellable = stale_cancellable
+    manager._reservations[stale_id].cancellable = stale_cancellable
     manager._task_records[stale_id] = TaskRecord(
         task_id=stale_id,
         lane="ocr",
@@ -129,6 +133,58 @@ def test_stale_accepted_submission_cannot_take_lane_ownership():
     assert stale_cancellable.is_cancelled()
     assert manager._task_records[stale_id].delivery is DeliveryState.SUPERSEDED
     manager.shutdown()
+
+
+
+def test_dispatch_uses_default_errorback_when_none_is_supplied(monkeypatch):
+    manager = AtomicTaskManager()
+    task_id = "failed-task"
+    cancellable = Gio.Cancellable.new()
+    error = RuntimeError("controlled task failure")
+    record = TaskRecord(
+        task_id=task_id,
+        lane="ocr",
+        admission=AdmissionState.ACCEPTED,
+        submission=SubmissionState.ACCEPTED,
+        execution=ExecutionState.EXECUTION_FAILED,
+        cancellable=cancellable,
+        error=error,
+        traceback_str="controlled traceback",
+    )
+    manager._task_records[task_id] = record
+    manager._lanes["ocr"] = _Lane(task_id, cancellable)
+    reported = []
+    monkeypatch.setattr(manager, "_default_errorback", lambda exc, tb: reported.append((exc, tb)))
+
+    manager._dispatch_callback((record, None, None))
+
+    assert reported == [(error, "controlled traceback")]
+    manager.shutdown()
+
+
+def test_reaper_retains_generation_when_worker_termination_is_unproven():
+    reaper = Reaper(owner=object())
+    generation = PoolGeneration(
+        state=GenerationState.DRAINING,
+        executor=AcceptingExecutor(),
+    )
+
+    reaper._teardown_one(generation)
+
+    assert generation.state is GenerationState.RETAINED
+    assert generation.retained_reason == "executor shutdown requested; worker termination unproven"
+    assert generation.generation_id not in reaper._owned
+
+
+def test_terminal_store_update_does_not_evict_another_tombstone():
+    store = TerminalTaskStore(max_entries=2)
+    store.add("older", "ocr", "failed")
+    store.add("newer", "tts", "failed")
+
+    store.add("newer", "tts", "superseded")
+
+    assert store.get("older") is not None
+    assert store.get("newer")["final_state"] == "superseded"
 
 
 def test_isolated_submit_failure_preserves_previous_lane_owner(monkeypatch):
