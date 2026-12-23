@@ -168,6 +168,7 @@ def test_reaper_retains_generation_when_worker_termination_is_unproven():
         executor=AcceptingExecutor(),
     )
 
+    reaper.register(generation)
     reaper._teardown_one(generation)
 
     assert generation.state is GenerationState.RETAINED
