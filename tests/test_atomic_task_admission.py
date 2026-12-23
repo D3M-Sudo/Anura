@@ -20,9 +20,9 @@ from anura.core.task_record import (
     Reaper,
     ReconciliationState,
     SubmissionReservation,
-    TerminalTaskStore,
     SubmissionState,
     TaskRecord,
+    TerminalTaskStore,
 )
 
 
