@@ -1,0 +1,140 @@
+"""Regression tests for ANURA-TS-001 C1/C2 admission and lane semantics."""
+
+from concurrent.futures import Future
+import threading
+
+import pytest
+
+pytest.importorskip("gi")
+
+from gi.repository import Gio
+
+from anura.core.atomic_task_manager import AtomicTaskManager, _Lane
+from anura.core.task_record import (
+    AdmissionState,
+    DeliveryState,
+    ExecutionState,
+    ManagerState,
+    ReconciliationState,
+    SubmissionReservation,
+    SubmissionState,
+    TaskRecord,
+)
+
+
+class BlockingExecutor:
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.calls = 0
+
+    def submit(self, *args, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            self.entered.set()
+            assert self.release.wait(timeout=3)
+        return Future()
+
+    def shutdown(self, wait=False, cancel_futures=False):
+        return None
+
+
+class RejectingExecutor:
+    def submit(self, *args, **kwargs):
+        raise RuntimeError("controlled submit rejection")
+
+    def shutdown(self, wait=False, cancel_futures=False):
+        return None
+
+
+def test_admission_and_submit_are_serialized_against_shutdown():
+    manager = AtomicTaskManager()
+    executor = BlockingExecutor()
+    manager._executor = executor
+    submitted = {}
+
+    worker = threading.Thread(
+        target=lambda: submitted.setdefault("task_id", manager.execute(lambda: None))
+    )
+    worker.start()
+    assert executor.entered.wait(timeout=3)
+
+    shutdown_started = threading.Event()
+
+    def shutdown():
+        shutdown_started.set()
+        manager.shutdown()
+
+    closer = threading.Thread(target=shutdown)
+    closer.start()
+    assert shutdown_started.wait(timeout=3)
+
+    # The submit is still inside the manager's admission critical section.
+    assert manager._manager_state is ManagerState.RUNNING
+    executor.release.set()
+    worker.join(timeout=3)
+    closer.join(timeout=3)
+
+    assert not worker.is_alive()
+    assert not closer.is_alive()
+    task_id = submitted["task_id"]
+    reservation = manager._reservations[task_id]
+    assert reservation.state is SubmissionState.ACCEPTED
+    assert reservation.reconciliation is ReconciliationState.RECONCILED
+    assert manager._manager_state is ManagerState.SHUTDOWN
+    assert manager._executor is None
+
+
+def test_stale_accepted_submission_cannot_take_lane_ownership():
+    manager = AtomicTaskManager()
+    current_id = "current-task"
+    stale_id = "stale-task"
+    current_cancellable = Gio.Cancellable.new()
+    stale_cancellable = Gio.Cancellable.new()
+    manager._lanes["ocr"] = _Lane(current_id, current_cancellable)
+    manager._latest_admitted_seq["ocr"] = 2
+    manager._reservations[stale_id] = SubmissionReservation(
+        task_id=stale_id,
+        lane="ocr",
+        admission_seq=1,
+        state=SubmissionState.ACCEPTED,
+    )
+    manager._reservations[stale_id]._cancellable = stale_cancellable
+    manager._task_records[stale_id] = TaskRecord(
+        task_id=stale_id,
+        lane="ocr",
+        admission_seq=1,
+        admission=AdmissionState.ACCEPTED,
+        submission=SubmissionState.ACCEPTED,
+        execution=ExecutionState.QUEUED,
+        cancellable=stale_cancellable,
+    )
+
+    with manager._state_lock:
+        manager._commit_supersession("ocr", stale_id, 1)
+
+    assert manager._lanes["ocr"].task_id == current_id
+    assert not current_cancellable.is_cancelled()
+    assert stale_cancellable.is_cancelled()
+    assert manager._task_records[stale_id].delivery is DeliveryState.SUPERSEDED
+    manager.shutdown()
+
+
+def test_isolated_submit_failure_preserves_previous_lane_owner(monkeypatch):
+    manager = AtomicTaskManager()
+    current_id = "previous-owner"
+    current_cancellable = Gio.Cancellable.new()
+    manager._lanes["ocr"] = _Lane(current_id, current_cancellable)
+    manager._isolated_cancellation_map = {}
+    rejecting = RejectingExecutor()
+    monkeypatch.setattr(manager, "_ensure_process_executor_locked", lambda: rejecting)
+
+    new_id = manager.execute_isolated(lambda: None, lane="ocr")
+    reservation = manager._reservations[new_id]
+
+    assert manager._lanes["ocr"].task_id == current_id
+    assert not current_cancellable.is_cancelled()
+    assert reservation.state is SubmissionState.FAILED_SUBMIT
+    assert reservation.reconciliation is ReconciliationState.RECONCILED
+    assert new_id not in manager._isolated_cancellation_map
+    manager.shutdown()
