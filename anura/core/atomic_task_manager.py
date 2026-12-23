@@ -160,7 +160,7 @@ class AtomicTaskManager:
         if not reservation.counter_decremented:
             reservation.counter_decremented = True
             self._in_flight_count -= 1
-        # Record in terminal store if terminal
+        # Record terminal reservations in the terminal store.
         if reservation.state in (SubmissionState.REJECTED, SubmissionState.FAILED_SUBMIT):
             self._terminal_store.add(reservation.task_id, reservation.lane, reservation.state.value, "reconciled")
 
@@ -186,7 +186,7 @@ class AtomicTaskManager:
 
         self._committed_versions[lane] = committed_version
 
-        # Supersede previous task
+        # Supersede the previous task in this lane.
         previous = self._lanes.get(lane)
         if (
             previous is not None
@@ -196,12 +196,12 @@ class AtomicTaskManager:
         ):
             if not previous.cancellable.is_cancelled():
                 previous.cancellable.cancel()
-            # Mark as superseded in task records
+            # Mark the previous task as superseded in its task record.
             old_record = self._task_records.get(previous.task_id)
             if old_record is not None:
                 old_record.delivery = DeliveryState.SUPERSEDED
 
-        # Commit new lane slot
+        # Commit the new task as the lane owner.
         reservation = self._reservations.get(task_id)
         cancellable = getattr(reservation, "cancellable", None) if reservation else None
         if cancellable is None:
@@ -341,7 +341,20 @@ class AtomicTaskManager:
         lane: str = DEFAULT_LANE,
         on_superseded: Callable[[str], None] | None = None,
     ) -> str:
-        """Submit process-isolated work and supersede only after acceptance."""
+        """Submit process-isolated work and supersede only after acceptance.
+
+        Args:
+            command: Callable executed in the isolated worker process.
+            args: Positional arguments passed to command.
+            callback: Optional callback invoked when the command succeeds.
+            errorback: Optional callback invoked when the command fails.
+            status_callback: Optional callback for task status updates.
+            lane: Execution lane used for latest-wins task ownership.
+            on_superseded: Optional callback invoked when this task is superseded.
+
+        Returns:
+            The identifier assigned to the submitted task.
+        """
         new_task_id = str(uuid.uuid4())
         future = None
         executor = None
@@ -507,7 +520,20 @@ class AtomicTaskManager:
         lane: str = DEFAULT_LANE,
         on_superseded: Callable[[str], None] | None = None,
     ) -> str:
-        """Submit thread work atomically with respect to shutdown and lane commit."""
+        """Submit thread work atomically with respect to shutdown and lane commit.
+
+        Args:
+            command: Callable executed by the thread executor.
+            args: Positional arguments passed to command.
+            callback: Optional callback invoked when the command succeeds.
+            errorback: Optional callback invoked when the command fails.
+            pass_task_id: Whether to pass the task identifier to command.
+            lane: Execution lane used for latest-wins task ownership.
+            on_superseded: Optional callback invoked when this task is superseded.
+
+        Returns:
+            The identifier assigned to the submitted task.
+        """
         new_task_id = str(uuid.uuid4())
 
         with self._state_lock:
@@ -604,19 +630,31 @@ class AtomicTaskManager:
         lane: str = DEFAULT_LANE,
         on_superseded: Callable[[str], None] | None = None,
     ) -> str:
-        """Run *command* on a dedicated daemon thread instead of the pool.
+        """Run a command on a dedicated daemon thread instead of the pool.
 
-        Same lane/versioning semantics as :meth:`execute`, but the thread is a
-        daemon: CPython joins ``ThreadPoolExecutor`` workers at interpreter
-        exit, so a blocking request that cannot be cancelled (gTTS `save()`)
-        would otherwise keep the process alive after the window closed (#506).
+        This method follows the lane and versioning semantics of execute(),
+        but uses a daemon thread. CPython joins ThreadPoolExecutor workers at
+        interpreter exit, so a blocking request that cannot be cancelled
+        (such as gTTS save()) could otherwise keep the process alive after the
+        window closes (#506).
+
+        Args:
+            command: Callable executed by the daemon thread.
+            args: Positional arguments passed to command.
+            callback: Optional callback invoked when the command succeeds.
+            errorback: Optional callback invoked when the command fails.
+            lane: Execution lane used for latest-wins task ownership.
+            on_superseded: Optional callback invoked when this task is superseded.
+
+        Returns:
+            The identifier assigned to the submitted task.
         """
         new_task_id = str(uuid.uuid4())
 
         with self._state_lock:
             admission_seq = self._next_admission_seq()
             self._latest_admitted_seq[lane] = admission_seq
-            # Check shutdown state
+            # Check whether shutdown has closed admission.
             if self._manager_state in (ManagerState.SHUTTING_DOWN, ManagerState.SHUTDOWN):
                 reservation = SubmissionReservation(
                     task_id=new_task_id,
@@ -630,7 +668,7 @@ class AtomicTaskManager:
                 self._terminal_store.add(new_task_id, lane, "rejected", "admission_closed")
                 return new_task_id
 
-            # Admission open: reserve
+            # Reserve the task while admission remains open.
             reservation = SubmissionReservation(
                 task_id=new_task_id,
                 lane=lane,
@@ -642,7 +680,7 @@ class AtomicTaskManager:
             self._reservations[new_task_id] = reservation
             self._in_flight_count += 1
 
-            # Begin lane (daemon threads: immediate supersession for backward compat)
+            # Begin the lane and preserve immediate daemon-task supersession for compatibility.
             current_cancellable, old_task_id = self._begin_lane_locked(lane, new_task_id)
 
         if old_task_id:
@@ -1005,7 +1043,7 @@ class AtomicTaskManager:
         if not self._lane_owns(result.lane, result.task_id):
             return self._handle_superseded(result.task_id, on_superseded)
 
-        # Use default errorback if none provided
+        # Use the default error callback when the caller provides none.
         eb = errorback or self._default_errorback
         if result.error is None:
             return GLib.SOURCE_REMOVE
@@ -1027,16 +1065,17 @@ class AtomicTaskManager:
     def shutdown(self) -> ShutdownReport:
         """Shut down the executors cleanly without deadlocking.
 
-        Returns a ShutdownReport describing what was accomplished.
+        Returns:
+            A report describing the shutdown outcome and any resources that
+            remain unresolved.
 
-        Deadlock scenario that this method must avoid:
-          1. shutdown() acquires _state_lock.
-          2. ProcessPoolExecutor.shutdown(wait=True) blocks waiting for
-             _executor_manager_thread to join.
-          3. _executor_manager_thread tries to deliver a future result by
-             calling result_wrapper, which does `with self._state_lock`.
-          4. _state_lock is already held by step 1 → both threads wait
-             forever.
+        The method must avoid the following deadlock scenario:
+            1. shutdown() acquires _state_lock.
+            2. ProcessPoolExecutor.shutdown(wait=True) waits for
+               _executor_manager_thread to join.
+            3. _executor_manager_thread tries to deliver a future result
+               through result_wrapper, which acquires _state_lock.
+            4. The lock is still held by step 1, so both threads wait forever.
 
         Fix: capture the executor references under the lock, clear them so
         no new work can be submitted, then release the lock *before* calling
@@ -1047,7 +1086,7 @@ class AtomicTaskManager:
         states into REJECTED. Those states are either ACCEPTED (if submit
         completed) or UNRESOLVED (if budget exhausted during submission).
         """
-        # Capture + clear under lock so no new submissions can race.
+        # Capture and clear executor references under the lock to prevent new submissions.
         with self._state_lock:
             thread_executor = self._executor
             process_executor = self._process_executor
@@ -1071,7 +1110,7 @@ class AtomicTaskManager:
             timeout_used=0.0,
         )
 
-        # Shut down OUTSIDE the lock — prevents the deadlock described above.
+        # Shut down executors outside the lock to prevent the deadlock described above.
 
         # 0. Cancel every lane so cooperative tasks stop at their next check
         #    (#506); a task blocked in I/O still finishes, but its result is
