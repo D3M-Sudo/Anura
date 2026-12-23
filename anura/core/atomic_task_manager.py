@@ -42,6 +42,8 @@ from anura.core.task_record import (  # noqa: E402
     TerminalTaskStore,
 )
 
+from anura.utils.singleton import get_instance  # noqa: E402
+
 # Lane used by callers that do not care about task kinds. Tasks in one lane
 # supersede each other; tasks in different lanes never do (#507).
 DEFAULT_LANE = "default"
