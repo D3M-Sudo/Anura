@@ -3,16 +3,16 @@
 #
 # SPDX-License-Identifier: MIT
 
-from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
 import multiprocessing
 import multiprocessing.managers
 import threading
 import time
 import traceback
-from typing import Any
 import uuid
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from typing import Any
 
 import gi
 
@@ -33,7 +33,6 @@ from anura.core.task_record import (  # noqa: E402
     DeliveryState,
     ExecutionState,
     GenerationState,
-    Lane as LaneRecord,
     ManagerState,
     PoolGeneration,
     ReconciliationState,
@@ -41,9 +40,9 @@ from anura.core.task_record import (  # noqa: E402
     ShutdownReport,
     SubmissionReservation,
     SubmissionState,
+    Reaper,
     TaskRecord,
     TerminalTaskStore,
-    Reaper,
 )
 
 # Lane used by callers that do not care about task kinds. Tasks in one lane
@@ -193,10 +192,14 @@ class AtomicTaskManager:
 
         # Supersede previous task
         previous = self._lanes.get(lane)
-        if previous is not None and previous.task_id != task_id:
-            if hasattr(previous, "cancellable") and previous.cancellable is not None:
-                if not previous.cancellable.is_cancelled():
-                    previous.cancellable.cancel()
+        if (
+            previous is not None
+            and previous.task_id != task_id
+            and hasattr(previous, "cancellable")
+            and previous.cancellable is not None
+        ):
+            if not previous.cancellable.is_cancelled():
+                previous.cancellable.cancel()
             # Mark as superseded in task records
             old_record = self._task_records.get(previous.task_id)
             if old_record is not None:
@@ -563,7 +566,7 @@ class AtomicTaskManager:
             reservation.executor_ref = executor
 
             try:
-                future = executor.submit(
+                executor.submit(
                     self._run_task,
                     command,
                     args,
@@ -810,9 +813,7 @@ class AtomicTaskManager:
             lane_state = self._lanes.get(task_record.lane)
             if lane_state is None or lane_state.task_id != task_record.task_id:
                 return False
-            if lane_state.cancellable.is_cancelled():
-                return False
-            return True
+            return not lane_state.cancellable.is_cancelled()
 
     def _schedule_dispatch(
         self, task_record: TaskRecord, callback: Callable | None, errorback: Callable | None
@@ -1063,7 +1064,6 @@ class AtomicTaskManager:
             self._process_manager = None
             self._isolated_cancellation_map = None
 
-            old_manager_state = self._manager_state
             self._manager_state = ManagerState.SHUTTING_DOWN
 
         report = ShutdownReport(
