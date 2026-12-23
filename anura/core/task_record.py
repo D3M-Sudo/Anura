@@ -43,16 +43,22 @@ class Reaper:
     """Manages lifecycle and teardown of retained resources.
 
     The Reaper is a daemon thread that attempts bounded teardown of
-    retained resources. It does NOT guarantee forced termination of
-    worker threads/processes. Resources that cannot be released are
+    retained resources. It does not guarantee forced termination of
+    worker threads or processes. Resources that cannot be released are
     marked RETAINED and remain tracked.
 
-    The Reaper is NOT a guarantee of cleanup completion. If the Reaper
-    thread dies, retained resources remain tracked in the owner's
+    The Reaper does not guarantee that cleanup will complete. If its
+    thread exits, retained resources remain tracked in the owner's
     retained_generations list.
     """
 
     def __init__(self, owner: Any, timeout: float = 5.0) -> None:
+        """Initialize the reaper.
+
+        Args:
+            owner: Object that owns the retained resource generations.
+            timeout: Maximum time to wait for the reaper thread to stop.
+        """
         self._owner = owner
         self._timeout = timeout
         self._owned: dict[str, Any] = {}
@@ -61,6 +67,7 @@ class Reaper:
         self._running = False
 
     def start(self) -> None:
+        """Start the background resource teardown loop."""
         if self._running:
             return
         self._running = True
@@ -107,11 +114,16 @@ class Reaper:
             self._owned.pop(gen.generation_id, None)
 
     def register(self, gen: PoolGeneration) -> None:
-        """Register a generation for Reaper management."""
+        """Register a pool generation for reaper management.
+
+        Args:
+            gen: Pool generation whose resources the reaper will manage.
+        """
         with self._lock:
             self._owned[gen.generation_id] = gen
 
     def stop(self) -> None:
+        """Stop the reaper and wait up to the configured timeout."""
         self._running = False
         if self._thread is not None:
             self._thread.join(timeout=self._timeout)
@@ -239,10 +251,10 @@ class SubmissionReservation:
     state: SubmissionState = SubmissionState.RESERVED
     reserved_at: float = field(default_factory=time.monotonic)
     owner_thread: int = field(default_factory=threading.get_ident)
-    expected_executor: str = "thread"  # "thread" | "process" | "daemon"
+    expected_executor: str = "thread"  # Executor type: thread, process, or daemon.
     executor_ref: Any = None
     future: Any = None
-    cancellable: Any = None  # Gio.Cancellable associated with this reservation
+    cancellable: Any = None  # Gio.Cancellable used to request cancellation. used to request cancellation. associated with this reservation.
     error: Exception | None = None
     reconciliation: ReconciliationState = ReconciliationState.PENDING
     counter_decremented: bool = False
@@ -270,8 +282,8 @@ class CallbackReservation:
 class CancellationReceipt:
     """Records a cancellation request and its outcome.
 
-    worker_termination_claimed is False until a verifiable API proves
-    the worker has terminated.
+    The worker_termination_claimed field remains false until a
+    verifiable API proves that the worker has terminated.
     """
 
     task_id: str = ""
@@ -342,7 +354,7 @@ class ShutdownReport:
     """Report produced by shutdown() describing what was accomplished."""
 
     manager_state: str = "running"
-    outcome: str = "clean"  # clean, degraded, blocked
+    outcome: str = "clean"  # Possible outcomes: clean, degraded, or blocked.
     pending_tasks: int = 0
     active_futures: int = 0
     retained_generations: list = field(default_factory=list)
@@ -367,7 +379,7 @@ class TerminalTaskStore:
     """
 
     max_entries: int = 1024
-    ttl_seconds: float = 600.0  # 10 minutes
+    ttl_seconds: float = 600.0  # Ten minutes.
     clock: Callable[[], float] = time.monotonic
     _entries: dict = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -409,9 +421,9 @@ class PoolGeneration:
 
     generation_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     state: GenerationState = GenerationState.INITIALIZING
-    owner: Any = None  # AtomicTaskManager or Reaper
-    executor: Any = None  # ThreadPoolExecutor or ProcessPoolExecutor
-    process_manager: Any = None  # multiprocessing.managers.SyncManager
+    owner: Any = None  # AtomicTaskManager or Reaper instance.
+    executor: Any = None  # ThreadPoolExecutor or ProcessPoolExecutor instance.
+    process_manager: Any = None  # multiprocessing SyncManager instance.
     cancellation_map: Any = None
     created_at: float = field(default_factory=time.monotonic)
     retained_reason: str | None = None
@@ -442,4 +454,4 @@ TTS_LANE = "tts"
 CLEANUP_LANE = "cleanup"
 CLIPBOARD_LANE = "clipboard"
 EXPORT_LANE = "export"
-TRANSFERRING = "transferring"  # Sentinel for ownership transfer
+TRANSFERRING = "transferring"  # Sentinel used during ownership transfer.
