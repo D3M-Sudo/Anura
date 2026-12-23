@@ -90,18 +90,13 @@ class Reaper:
         if gen.state != GenerationState.DRAINING:
             return
         gen.state = GenerationState.TERMINATING
-        # Attempt executor shutdown
+        # Let teardown failures propagate to _run(), which records the
+        # generation as RETAINED with the failure reason. Do not mark a
+        # partially released generation as TERMINATED.
         if gen.executor is not None:
-            try:
-                gen.executor.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                pass
-        # Attempt manager shutdown
+            gen.executor.shutdown(wait=False, cancel_futures=True)
         if gen.process_manager is not None:
-            try:
-                gen.process_manager.shutdown()
-            except Exception:
-                pass
+            gen.process_manager.shutdown()
         gen.state = GenerationState.TERMINATED
         with self._lock:
             self._owned.pop(gen.generation_id, None)
