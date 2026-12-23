@@ -123,8 +123,8 @@ class AtomicTaskManager:
     """
 
     def __init__(self) -> None:
-        # One slot per lane: a task only supersedes the previous task of its own
-        # lane, so OCR, TTS and cleanup cannot invalidate each other (#507).
+        # Keep one slot per lane so a task only supersedes work in its own lane.
+        # This prevents OCR, TTS, and cleanup from invalidating one another (#507).
         self._lanes: dict[str, _Lane] = {}
         self._executor: ThreadPoolExecutor | None = None
         self._process_executor: ProcessPoolExecutor | None = None
@@ -241,7 +241,7 @@ class AtomicTaskManager:
         """Lazy initialization of the thread executor."""
         with self._state_lock:
             if self._executor is None:
-                # Note: ThreadPoolExecutor doesn't support setting daemon=True directly.
+                # ThreadPoolExecutor does not support setting daemon=True directly.
                 # Lazy initialization ensures these threads only exist when needed.
                 self._executor = ThreadPoolExecutor(
                     max_workers=1,
@@ -252,27 +252,27 @@ class AtomicTaskManager:
     def _ensure_process_executor_locked(self) -> ProcessPoolExecutor:
         """Initialize or recover the process executor. MUST be called with _state_lock held."""
         if self._process_executor is not None:
-            # Detect a broken pool (e.g. Tesseract segfault killed the worker).
-            # A broken executor raises BrokenProcessPool on every subsequent submit();
-            # we must tear it down and recreate it before the next task.
+            # Detect a broken pool, such as one whose worker was killed by a Tesseract crash.
+            # A broken executor raises BrokenProcessPool on every subsequent submit().
+            # Tear it down and recreate it before submitting the next task.
             try:
                 if self._process_executor._broken:  # type: ignore[attr-defined]
                     logger.warning("AtomicTaskManager: Detected broken process pool — recovering")
                     self._teardown_process_executor_locked()
             except AttributeError:
-                # _broken is a CPython implementation detail; if it's missing,
-                # we'll catch BrokenProcessPool at submit() time in result_wrapper.
+                # The _broken attribute is a CPython implementation detail.
+                # If it is unavailable, result_wrapper handles BrokenProcessPool during submission.
                 pass
 
         if self._process_executor is None:
-            # Use a single worker for process-isolated tasks (OCR) to avoid
-            # memory thrashing while still bypassing the GIL.
-            # We use 'spawn' to be safe with GTK/GObject.
+            # Use one worker for process-isolated OCR tasks to avoid memory
+            # pressure while still bypassing the GIL.
+            # Use the spawn context to remain safe with GTK and GObject.
             ctx = multiprocessing.get_context("spawn")
             self._process_executor = ProcessPoolExecutor(max_workers=1, mp_context=ctx)
             self._process_manager = ctx.Manager()
             self._isolated_cancellation_map = self._process_manager.dict()
-            # Create PoolGeneration for this executor.
+            # Create a pool generation for this executor.
             gen = PoolGeneration(
                 state=GenerationState.ACTIVE,
                 owner=self,
@@ -286,14 +286,13 @@ class AtomicTaskManager:
 
     def _teardown_process_executor_locked(self) -> None:
         """Shut down and discard the broken process executor. MUST be called with _state_lock held."""
-        # Update PoolGeneration state.
+        # Update the pool generation state.
         gen = self._pool_generation
         if gen is not None:
             gen.state = GenerationState.DRAINING
         try:
             if self._process_executor:
-                # Use wait=True during teardown to ensure worker processes are reaped
-                # and don't become orphans.
+                # Wait during teardown so worker processes are reaped and do not become orphans.
                 self._process_executor.shutdown(wait=True, cancel_futures=True)
         except (RuntimeError, OSError) as e:
             logger.debug(f"AtomicTaskManager: Executor shutdown omitted or failed: {e}")
@@ -789,7 +788,7 @@ class AtomicTaskManager:
 
         except Exception as e:
             tb_str = traceback.format_exc()
-            # Update TaskRecord execution state.
+            # Update the task record's execution state.
             with self._state_lock:
                 task_record = self._task_records.get(task_id)
                 if task_record is not None:
@@ -814,7 +813,7 @@ class AtomicTaskManager:
         try:
             if future.cancelled():
                 return ExecutionState.EXECUTION_CANCELLED
-            future.result()  # raises if exception
+            future.result()  # Raise if the future completed with an exception.
             return ExecutionState.EXECUTION_FINISHED
         except Exception:
             return ExecutionState.EXECUTION_FAILED
@@ -825,23 +824,23 @@ class AtomicTaskManager:
         Considers task identity, lane version, delivery state, and lifecycle.
         """
         with self._state_lock:
-            # Task must exist
+            # Confirm that the task record exists.
             if task_record.task_id not in self._task_records:
                 return False
-            # Delivery must not be suppressed
+            # Confirm that callback delivery has not been suppressed.
             if task_record.delivery in (DeliveryState.SUPERSEDED, DeliveryState.DELIVERY_SUPPRESSED):
                 return False
-            # Manager must not be shutting down
+            # Confirm that the manager is not shutting down.
             if self._manager_state in (ManagerState.SHUTTING_DOWN, ManagerState.SHUTDOWN):
                 return False
-            # Callback reservation must not already be terminal
+            # Confirm that the callback reservation is not already terminal.
             if task_record.callback_reservation.state in (
                 CallbackState.COMPLETED,
                 CallbackState.FAILED,
                 CallbackState.SUPPRESSED,
             ):
                 return False
-            # Lane ownership check: task must still own its lane
+            # Confirm that the task still owns its lane.
             lane_state = self._lanes.get(task_record.lane)
             if lane_state is None or lane_state.task_id != task_record.task_id:
                 return False
@@ -878,7 +877,7 @@ class AtomicTaskManager:
         """
         task_record, callback, errorback = data
 
-        # Validate callback validity
+        # Validate whether the callback can still be delivered.
         if not self._is_callback_valid(task_record):
             with self._state_lock:
                 task_record.callback_reservation.state = CallbackState.SUPPRESSED
@@ -886,19 +885,19 @@ class AtomicTaskManager:
                 task_record.suppressed_callbacks = 1
             return GLib.SOURCE_REMOVE
 
-        # Mark STARTED under lock
+        # Mark the callback as started while holding the lock.
         with self._state_lock:
             task_record.callback_reservation.state = CallbackState.STARTED
             self._started_callbacks_count = getattr(self, "_started_callbacks_count", 0) + 1
 
-        # Execute callback OUTSIDE lock
+        # Execute the callback outside the lock.
         try:
             if task_record.execution == ExecutionState.EXECUTION_FINISHED and callback is not None:
                 callback(task_record.result_data)
             elif task_record.execution == ExecutionState.EXECUTION_FAILED:
                 (errorback or self._default_errorback)(task_record.error, task_record.traceback_str)
             elif task_record.execution == ExecutionState.EXECUTION_CANCELLED:
-                # Cancelled: no callback delivered
+                # The task was cancelled, so do not deliver its callback.
                 pass
 
             with self._state_lock:
@@ -950,8 +949,8 @@ class AtomicTaskManager:
             and self._isolated_cancellation_map is not None
             and task_id in self._isolated_cancellation_map
         ):
-            # If the task is in the map, its value determines the cancellation state.
-            # This is critical for worker processes where _current_task_id is always None.
+            # The map value determines whether the task has been cancelled.
+            # This check is required because worker processes always see _current_task_id as None.
             return self._isolated_cancellation_map.get(task_id, False)
 
         # Check every lane for the task identifier.
@@ -1128,7 +1127,7 @@ class AtomicTaskManager:
                 1 for r in self._reservations.values() if r.future is not None and not r.future.done()
             )
             report.pending_tasks = len(pending)
-            # Count daemon pending (tasks submitted via execute_daemon)
+            # Count pending tasks submitted through execute_daemon().
             report.daemon_pending = sum(
                 1
                 for r in self._reservations.values()
@@ -1136,21 +1135,21 @@ class AtomicTaskManager:
                 and r.reconciliation == ReconciliationState.RECONCILED
                 and r.state == SubmissionState.ACCEPTED
             )
-            # Retained generations
+            # Record generations whose resources remain retained.
             if self._pool_generation is not None:
                 report.retained_generations.append(self._pool_generation.generation_id)
 
         for reservation in pending:
             self._transfer_to_reconciler(reservation)
 
-        # 1. Thread executor (main process tasks)
+        # Shut down the thread executor for tasks running in the main process.
         if thread_executor is not None:
             try:
                 thread_executor.shutdown(wait=False, cancel_futures=True)
             except Exception as e:
                 logger.debug(f"AtomicTaskManager: Thread executor shutdown warning: {e}")
 
-        # 2. Process executor
+        # Shut down the process executor.
         if process_executor is not None:
             try:
                 logger.debug("AtomicTaskManager: Shutting down process executor...")
@@ -1159,7 +1158,7 @@ class AtomicTaskManager:
             except (RuntimeError, OSError) as e:
                 logger.debug(f"AtomicTaskManager: process executor shutdown failed: {e}")
 
-        # 3. Process manager
+        # Shut down the process manager.
         if process_manager is not None:
             try:
                 logger.debug("AtomicTaskManager: Shutting down process manager...")
@@ -1168,7 +1167,7 @@ class AtomicTaskManager:
             except (RuntimeError, OSError) as e:
                 logger.debug(f"AtomicTaskManager: process manager shutdown failed: {e}")
 
-        # Determine outcome
+        # Determine the final shutdown outcome.
         if report.unresolved_submissions > 0 or report.rejected_submissions > 0:
             report.outcome = ShutdownOutcome.DEGRADED.value
         else:
