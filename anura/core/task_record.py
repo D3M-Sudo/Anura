@@ -242,6 +242,7 @@ class SubmissionReservation:
     expected_executor: str = "thread"  # "thread" | "process" | "daemon"
     executor_ref: Any = None
     future: Any = None
+    cancellable: Any = None  # Gio.Cancellable associated with this reservation
     error: Exception | None = None
     reconciliation: ReconciliationState = ReconciliationState.PENDING
     counter_decremented: bool = False
