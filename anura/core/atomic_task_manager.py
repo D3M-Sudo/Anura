@@ -857,8 +857,8 @@ class AtomicTaskManager:
         try:
             if task_record.execution == ExecutionState.EXECUTION_FINISHED and callback is not None:
                 callback(task_record.result_data)
-            elif task_record.execution == ExecutionState.EXECUTION_FAILED and errorback is not None:
-                errorback(task_record.error, task_record.traceback_str)
+            elif task_record.execution == ExecutionState.EXECUTION_FAILED:
+                (errorback or self._default_errorback)(task_record.error, task_record.traceback_str)
             elif task_record.execution == ExecutionState.EXECUTION_CANCELLED:
                 # Cancelled: no callback delivered
                 pass
