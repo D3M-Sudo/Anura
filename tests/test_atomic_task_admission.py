@@ -61,9 +61,7 @@ def test_admission_and_submit_are_serialized_against_shutdown():
     manager._executor = executor
     submitted = {}
 
-    worker = threading.Thread(
-        target=lambda: submitted.setdefault("task_id", manager.execute(lambda: None))
-    )
+    worker = threading.Thread(target=lambda: submitted.setdefault("task_id", manager.execute(lambda: None)))
     worker.start()
     assert executor.entered.wait(timeout=3)
 
@@ -159,12 +157,8 @@ def test_concurrent_thread_admissions_commit_in_serialized_order():
     manager._executor = executor
     task_ids = {}
 
-    first = threading.Thread(
-        target=lambda: task_ids.setdefault("first", manager.execute(lambda: None, lane="ocr"))
-    )
-    second = threading.Thread(
-        target=lambda: task_ids.setdefault("second", manager.execute(lambda: None, lane="ocr"))
-    )
+    first = threading.Thread(target=lambda: task_ids.setdefault("first", manager.execute(lambda: None, lane="ocr")))
+    second = threading.Thread(target=lambda: task_ids.setdefault("second", manager.execute(lambda: None, lane="ocr")))
 
     first.start()
     assert executor.entered.wait(timeout=3)
