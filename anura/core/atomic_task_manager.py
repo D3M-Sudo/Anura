@@ -175,7 +175,7 @@ class AtomicTaskManager:
         # An older accepted submission must never replace a newer admission.
         if admission_seq < self._latest_admitted_seq.get(lane, 0):
             reservation = self._reservations.get(task_id)
-            cancellable = getattr(reservation, "_cancellable", None) if reservation else None
+            cancellable = getattr(reservation, "cancellable", None) if reservation else None
             if cancellable is not None and not cancellable.is_cancelled():
                 cancellable.cancel()
             task_record = self._task_records.get(task_id)
@@ -203,7 +203,7 @@ class AtomicTaskManager:
 
         # Commit new lane slot
         reservation = self._reservations.get(task_id)
-        cancellable = getattr(reservation, "_cancellable", None) if reservation else None
+        cancellable = getattr(reservation, "cancellable", None) if reservation else None
         if cancellable is None:
             cancellable = Gio.Cancellable.new()
         self._lanes[lane] = _Lane(task_id, cancellable)
