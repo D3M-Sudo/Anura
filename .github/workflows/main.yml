@@ -655,12 +655,15 @@ jobs:
                 arm64) APP_LIBDIR=aarch64-linux-gnu ;;
                 *) echo "::error::Unexpected smoke-test architecture"; exit 1 ;;
               esac
-              export LD_LIBRARY_PATH="/opt/anura/usr/lib/$APP_LIBDIR:/opt/anura/usr/lib"
               echo "=== Auditing the declared Anura runtime ELF dependency scope ==="
               bash /usr/local/bin/audit_elf_dependencies.sh --self-test
               bash /usr/local/bin/audit_elf_dependencies.sh /opt/anura "$APP_LIBDIR"
+              # Keep bundled libraries scoped to Anura; host dbus-daemon must
+              # resolve its own matching system libdbus.
               NO_AT_BRIDGE=1 GTK_A11Y=none LIBGL_ALWAYS_SOFTWARE=1 \
-                APPDIR=/opt/anura timeout 90 dbus-run-session -- xvfb-run -a /opt/anura/AppRun --help
+                APPDIR=/opt/anura timeout 90 dbus-run-session -- xvfb-run -a \
+                env LD_LIBRARY_PATH="/opt/anura/usr/lib/$APP_LIBDIR:/opt/anura/usr/lib" \
+                /opt/anura/AppRun --help
             '
       - name: Upload AppImage and zsync CI artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
