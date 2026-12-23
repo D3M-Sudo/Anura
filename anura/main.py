@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sys
 
-# Bootstrap hardware and logging as early as possible
+# Initialize hardware and logging as early as possible.
 from anura.core.boot import boot_audit
 from anura.core.logger import setup_logging
 
@@ -25,7 +25,7 @@ from gettext import gettext as _
 
 import gi
 
-# Set GTK version requirements before imports
+# Set the required GTK version before importing GI modules.
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Notify", "0.7")
@@ -38,7 +38,7 @@ from loguru import logger
 from anura.config import APP_ID, XDG_DATA_HOME
 from anura.core.resources import load_gresource_bundle
 
-# Load GResource before importing any widgets
+# Load the GResource bundle before importing widgets.
 if not load_gresource_bundle():
     logger.critical("GResource bundle is required to run Anura. The application cannot start.")
     sys.exit(1)
@@ -177,7 +177,7 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
         with contextlib.suppress(Exception):
             get_clipboard_service().cancel_pending_operations()
 
-        # #536: clean up TTS only if it was actually used. The lazy getter used
+        # #536: Clean up TTS only if it was actually used. The lazy getter used
         # to construct TTSService — and start a network fetch of the Google
         # language catalog — during shutdown of a silent CLI run that never
         # touched TTS.
@@ -293,7 +293,7 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
     def _on_uri_detected(self, _controller, url: str, copy_requested: bool) -> None:
         win = self.get_active_window()
 
-        # #529: loopback and private-network destinations always need an
+        # #529: Loopback and private-network destinations always need an
         # explicit confirmation, even when autolinks is enabled: a crafted QR
         # code must not drive the browser into a local administration UI or an
         # intranet service that trusts browser-originated requests.
