@@ -39,6 +39,15 @@ class BlockingExecutor:
         return None
 
 
+
+class AcceptingExecutor:
+    def submit(self, *args, **kwargs):
+        return Future()
+
+    def shutdown(self, wait=False, cancel_futures=False):
+        return None
+
+
 class RejectingExecutor:
     def submit(self, *args, **kwargs):
         raise RuntimeError("controlled submit rejection")
@@ -142,4 +151,54 @@ def test_isolated_submit_failure_preserves_previous_lane_owner(monkeypatch):
     assert reservation.state is SubmissionState.FAILED_SUBMIT
     assert reservation.reconciliation is ReconciliationState.RECONCILED
     assert new_id not in manager._isolated_cancellation_map
+    manager.shutdown()
+
+
+
+def test_concurrent_thread_admissions_commit_in_serialized_order():
+    manager = AtomicTaskManager()
+    executor = BlockingExecutor()
+    manager._executor = executor
+    task_ids = {}
+
+    first = threading.Thread(
+        target=lambda: task_ids.setdefault("first", manager.execute(lambda: None, lane="ocr"))
+    )
+    second = threading.Thread(
+        target=lambda: task_ids.setdefault("second", manager.execute(lambda: None, lane="ocr"))
+    )
+
+    first.start()
+    assert executor.entered.wait(timeout=3)
+    second.start()
+    executor.release.set()
+    first.join(timeout=3)
+    second.join(timeout=3)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    first_record = manager._task_records[task_ids["first"]]
+    second_record = manager._task_records[task_ids["second"]]
+    assert first_record.admission_seq < second_record.admission_seq
+    assert manager._current_lane_task_id("ocr") == task_ids["second"]
+    assert manager.is_cancelled(task_ids["first"])
+    manager.shutdown()
+
+
+def test_isolated_success_supersedes_only_after_executor_accepts(monkeypatch):
+    manager = AtomicTaskManager()
+    old_id = "previous-isolated-owner"
+    old_cancellable = Gio.Cancellable.new()
+    manager._lanes["ocr"] = _Lane(old_id, old_cancellable)
+    manager._isolated_cancellation_map = {}
+    accepting = AcceptingExecutor()
+    monkeypatch.setattr(manager, "_ensure_process_executor_locked", lambda: accepting)
+
+    new_id = manager.execute_isolated(lambda: None, lane="ocr")
+    reservation = manager._reservations[new_id]
+
+    assert reservation.state is SubmissionState.ACCEPTED
+    assert reservation.reconciliation is ReconciliationState.RECONCILED
+    assert manager._current_lane_task_id("ocr") == new_id
+    assert old_cancellable.is_cancelled()
     manager.shutdown()
