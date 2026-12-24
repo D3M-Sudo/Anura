@@ -16,6 +16,7 @@ because its state evolves; SubmissionReservation is mutable during submission).
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 import enum
 import threading
@@ -47,9 +48,9 @@ class Reaper:
     worker threads or processes. Resources that cannot be released are
     marked RETAINED and remain tracked.
 
-    The Reaper does not guarantee that cleanup will complete. If its
-    thread exits, retained resources remain tracked in the owner's
-    retained_generations list.
+    The Reaper is a daemon and cannot guarantee cleanup after the
+    application process exits. Unresolved generations remain in its registry
+    while the process is alive. Stopping the thread preserves that registry.
     """
 
     def __init__(self, owner: Any, timeout: float = 5.0) -> None:
@@ -62,56 +63,109 @@ class Reaper:
         self._owner = owner
         self._timeout = timeout
         self._owned: dict[str, Any] = {}
+        self._claimed: set[str] = set()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._running = False
 
     def start(self) -> None:
-        """Start the background resource teardown loop."""
-        if self._running:
-            return
-        self._running = True
-        self._thread = threading.Thread(target=self._run, name="AnuraReaper", daemon=True)
-        self._thread.start()
+        """Start or resume the background resource teardown loop."""
+        with self._lock:
+            self._running = True
+            if self._thread is not None:
+                return
+            self._thread = threading.Thread(target=self._run, name="AnuraReaper", daemon=True)
+            try:
+                self._thread.start()
+            except RuntimeError:
+                self._thread = None
+                self._running = False
+                raise
 
     def _run(self) -> None:
-        """Reaper main loop: attempt teardown of owned resources."""
-        while self._running:
+        """Attempt teardown while running, keeping unresolved generations registered."""
+        while True:
             with self._lock:
-                items = list(self._owned.items())
-            for gen_id, gen in items:
-                try:
-                    self._teardown_one(gen)
-                except Exception as exc:
-                    logger.debug(f"Reaper: teardown failed for {gen_id}: {exc}")
-                    # Mark the generation as retained.
-                    if hasattr(gen, "state"):
-                        gen.state = GenerationState.RETAINED
-                    if hasattr(gen, "retained_reason"):
-                        gen.retained_reason = str(exc)
-            # Pause briefly before the next teardown cycle.
+                if not self._running or not self._owned:
+                    self._running = False
+                    self._thread = None
+                    return
+                items = list(self._owned.values())
+            for gen in items:
+                with self._lock:
+                    if not self._running:
+                        break
+                self._teardown_one(gen)
             time.sleep(0.5)
 
     def _teardown_one(self, gen: PoolGeneration) -> None:
-        """Attempt teardown of a single generation."""
-        if gen.state != GenerationState.DRAINING:
-            return
-        gen.state = GenerationState.TERMINATING
-        # Allow teardown failures to propagate to _run(), which records the
-        # generation as RETAINED with the failure reason. Do not mark a
-        # partially released generation as TERMINATED.
-        if gen.executor is not None:
-            gen.executor.shutdown(wait=False, cancel_futures=True)
-            # Calling shutdown(wait=False) only requests shutdown; it does not prove
-            # that already-running worker threads have terminated.
-            gen.state = GenerationState.RETAINED
-            gen.retained_reason = "executor shutdown requested; worker termination unproven"
-            return
-        if gen.process_manager is not None:
-            gen.process_manager.shutdown()
-        gen.state = GenerationState.TERMINATED
+        """Claim a registered generation, then release resources outside the lock."""
         with self._lock:
-            self._owned.pop(gen.generation_id, None)
+            gen_id = gen.generation_id
+            if (
+                self._owned.get(gen_id) is not gen
+                or gen_id in self._claimed
+                or gen.state not in (GenerationState.DRAINING, GenerationState.RETAINED)
+            ):
+                return
+            self._claimed.add(gen_id)
+            gen.state = GenerationState.TERMINATING
+
+        terminated = False
+        reason = None
+        try:
+            if gen.executor is not None and not gen.shutdown_requested:
+                # CPython clears these references during shutdown. Retain the
+                # handles first so a later pass can observe their termination.
+                unused_pool = False
+                if not gen.shutdown_attempted:
+                    manager_thread = getattr(gen.executor, "_executor_manager_thread", None)
+                    workers = getattr(gen.executor, "_processes", None)
+                    if manager_thread is not None:
+                        gen.executor_handles = [manager_thread, *(workers or {}).values()]
+                    unused_pool = (
+                        isinstance(gen.executor, ProcessPoolExecutor) and manager_thread is None and workers == {}
+                    )
+                    gen.shutdown_attempted = True
+                gen.executor.shutdown(wait=False, cancel_futures=True)
+                gen.shutdown_requested = True
+                if unused_pool:
+                    gen.executor = None
+
+            if gen.executor is not None:
+                if not gen.executor_handles or any(h.is_alive() for h in gen.executor_handles):
+                    reason = "executor shutdown requested; worker termination unproven"
+                    return
+                gen.executor = None
+                gen.executor_handles = []
+
+            if gen.process_manager is not None:
+                gen.process_manager.shutdown()
+                gen.process_manager = None
+                gen.cancellation_map = None
+            elif gen.cancellation_map is not None:
+                reason = "IPC owner missing; release unproven"
+                return
+            terminated = True
+        except Exception as exc:
+            reason = str(exc)
+            logger.error(f"Reaper: teardown failed for {gen_id}: {exc}")
+        finally:
+            with self._lock:
+                if terminated:
+                    gen.state = GenerationState.TERMINATED
+                    gen.retained_reason = None
+                    gen.owner = None
+                    self._owned.pop(gen_id, None)
+                else:
+                    gen.state = GenerationState.RETAINED
+                    gen.retained_reason = reason or "resource release unproven"
+                self._claimed.discard(gen_id)
+
+    def generations(self) -> list[PoolGeneration]:
+        """Return a snapshot of generations whose release remains unproven."""
+        with self._lock:
+            return list(self._owned.values())
 
     def register(self, gen: PoolGeneration) -> None:
         """Register a pool generation for reaper management.
@@ -120,13 +174,18 @@ class Reaper:
             gen: Pool generation whose resources the reaper will manage.
         """
         with self._lock:
+            existing = self._owned.get(gen.generation_id)
+            if existing is not None and existing is not gen:
+                raise ValueError("Generation ID already registered to another object")
             self._owned[gen.generation_id] = gen
 
     def stop(self) -> None:
         """Stop the reaper and wait up to the configured timeout."""
-        self._running = False
-        if self._thread is not None:
-            self._thread.join(timeout=self._timeout)
+        with self._lock:
+            self._running = False
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=self._timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +313,7 @@ class SubmissionReservation:
     expected_executor: str = "thread"  # Executor type: thread, process, or daemon.
     executor_ref: Any = None
     future: Any = None
-    cancellable: Any = None  # Gio.Cancellable used to request cancellation. used to request cancellation. associated with this reservation.
+    cancellable: Any = None  # Gio.Cancellable associated with this reservation.
     error: Exception | None = None
     reconciliation: ReconciliationState = ReconciliationState.PENDING
     counter_decremented: bool = False
@@ -427,6 +486,9 @@ class PoolGeneration:
     cancellation_map: Any = None
     created_at: float = field(default_factory=time.monotonic)
     retained_reason: str | None = None
+    shutdown_requested: bool = False
+    shutdown_attempted: bool = False
+    executor_handles: list = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

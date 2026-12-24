@@ -154,11 +154,17 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
 
         from anura.core.atomic_task_manager import get_atomic_manager
 
-        report = get_atomic_manager().shutdown()
-        logger.debug(
-            f"AtomicTaskManager shutdown report: outcome={report.outcome}, "
-            f"unresolved={report.unresolved_submissions}, retained={len(report.retained_generations)}"
-        )
+        manager = get_atomic_manager()
+        # Do not wait on the GTK context for retained resources. The daemon
+        # reaper retains ownership while the process lives, but process exit
+        # can interrupt its work before release is proven.
+        manager.shutdown()
+        report = manager.last_shutdown_report()
+        if report is not None:
+            logger.debug(
+                f"AtomicTaskManager shutdown report: outcome={report.outcome}, "
+                f"unresolved={report.unresolved_submissions}, retained={len(report.retained_generations)}"
+            )
 
         Adw.Application.do_shutdown(self)
 
