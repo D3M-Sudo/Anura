@@ -121,10 +121,15 @@ class Reaper:
                 if not gen.shutdown_attempted:
                     manager_thread = getattr(gen.executor, "_executor_manager_thread", None)
                     workers = getattr(gen.executor, "_processes", None)
-                    if manager_thread is not None:
-                        gen.executor_handles = [manager_thread, *(workers or {}).values()]
+                    gen.executor_handles = [
+                        *([manager_thread] if manager_thread is not None else []),
+                        *(workers or {}).values(),
+                    ]
                     unused_pool = (
-                        isinstance(gen.executor, ProcessPoolExecutor) and manager_thread is None and workers == {}
+                        isinstance(gen.executor, ProcessPoolExecutor)
+                        and manager_thread is None
+                        and workers == {}
+                        and not gen.submission_uncertain
                     )
                     gen.shutdown_attempted = True
                 gen.executor.shutdown(wait=False, cancel_futures=True)
@@ -488,6 +493,7 @@ class PoolGeneration:
     retained_reason: str | None = None
     shutdown_requested: bool = False
     shutdown_attempted: bool = False
+    submission_uncertain: bool = False
     executor_handles: list = field(default_factory=list)
 
 

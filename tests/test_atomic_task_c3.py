@@ -215,7 +215,8 @@ def test_daemon_thread_start_failure_preserves_previous_lane_owner(manager, monk
         raise RuntimeError("controlled start failure")
 
     monkeypatch.setattr(threading.Thread, "start", fail)
-    manager.execute_daemon(lambda: None)
+    with pytest.raises(RuntimeError, match="controlled start failure"):
+        manager.execute_daemon(lambda: None)
     assert manager._current_lane_task_id("default") == previous
 
 
@@ -224,7 +225,9 @@ def test_daemon_thread_start_failure_reconciles_reservation(manager, monkeypatch
         raise RuntimeError("controlled start failure")
 
     monkeypatch.setattr(threading.Thread, "start", fail)
-    task = manager.execute_daemon(lambda: None)
+    with pytest.raises(RuntimeError, match="controlled start failure"):
+        manager.execute_daemon(lambda: None)
+    (task,) = manager._reservations
     assert manager._reservations[task].counter_decremented
     assert manager._task_records[task].execution == ExecutionState.EXECUTION_FAILED
     assert manager._in_flight_count == 0

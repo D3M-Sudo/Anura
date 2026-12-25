@@ -196,13 +196,16 @@ def test_isolated_submit_failure_preserves_previous_lane_owner(monkeypatch):
     rejecting = RejectingExecutor()
     monkeypatch.setattr(manager, "_ensure_process_executor_locked", lambda: rejecting)
 
-    new_id = manager.execute_isolated(lambda: None, lane="ocr")
-    reservation = manager._reservations[new_id]
+    with pytest.raises(RuntimeError, match="controlled submit rejection") as failure:
+        manager.execute_isolated(lambda: None, lane="ocr")
+    (reservation,) = manager._reservations.values()
+    new_id = reservation.task_id
 
     assert manager._lanes["ocr"].task_id == current_id
     assert not current_cancellable.is_cancelled()
     assert reservation.state is SubmissionState.FAILED_SUBMIT
     assert reservation.reconciliation is ReconciliationState.RECONCILED
+    assert reservation.error is failure.value
     assert new_id not in manager._isolated_cancellation_map
     manager.shutdown()
 

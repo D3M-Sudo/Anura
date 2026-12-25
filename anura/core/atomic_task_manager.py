@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MIT
 
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import CancelledError, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 import multiprocessing
 import multiprocessing.managers
@@ -89,6 +89,18 @@ def _isolated_process_worker(command: "Callable", args: tuple, task_id: str, sha
     updates from isolated workers must be delivered through the shared
     cancellation map or a dedicated IPC channel.
     """
+    # submit() can enqueue work before raising. Only the submitting process
+    # can publish acceptance, and it does so only after submit() returns.
+    deadline = time.monotonic() + 30.0
+    tick = threading.Event()
+    while True:
+        admitted = shared_map.get(f"admission:{task_id}")
+        if admitted is True:
+            break
+        if admitted is None or time.monotonic() >= deadline:
+            raise CancelledError("Isolated submission was not accepted")
+        tick.wait(min(0.01, max(0.0, deadline - time.monotonic())))
+
     mgr = get_atomic_manager()
     logger.remove()  # Silence child's re-imported default DEBUG stderr sink.
     mgr.set_isolated_cancellation_map(shared_map)
@@ -170,6 +182,33 @@ class AtomicTaskManager:
         # Record terminal reservations in the terminal store.
         if reservation.state in (SubmissionState.REJECTED, SubmissionState.FAILED_SUBMIT):
             self._terminal_store.add(reservation.task_id, reservation.lane, reservation.state.value, "reconciled")
+
+    def _fail_submission_locked(self, reservation: SubmissionReservation, record: TaskRecord, error: Exception) -> None:
+        """Record a pre-acceptance failure without masking the original exception.
+
+        The caller holds _state_lock. Reconciliation bookkeeping is completed
+        even if recording a terminal-store entry fails.
+        """
+        reservation.state = SubmissionState.FAILED_SUBMIT
+        reservation.error = error
+        record.admission = AdmissionState.REJECTED
+        record.submission = SubmissionState.FAILED_SUBMIT
+        if record.execution not in (
+            ExecutionState.EXECUTION_FINISHED,
+            ExecutionState.EXECUTION_FAILED,
+            ExecutionState.EXECUTION_CANCELLED,
+        ):
+            record.execution = ExecutionState.EXECUTION_FAILED
+            record.error = error
+            record.completed_at = time.monotonic()
+        try:
+            self._transfer_to_reconciler_locked(reservation)
+        except Exception:
+            logger.exception("AtomicTaskManager: secondary submission reconciliation failure")
+            reservation.reconciliation = ReconciliationState.RECONCILED
+            if not reservation.counter_decremented:
+                reservation.counter_decremented = True
+                self._in_flight_count -= 1
 
     def _commit_supersession(self, lane: str, task_id: str, admission_seq: int) -> None:
         """Commit supersession only after ACCEPTED. Uses monotonic admission_seq.
@@ -276,9 +315,18 @@ class AtomicTaskManager:
             # pressure while still bypassing the GIL.
             # Use the spawn context to remain safe with GTK and GObject.
             ctx = multiprocessing.get_context("spawn")
-            self._process_executor = ProcessPoolExecutor(max_workers=1, mp_context=ctx)
-            self._process_manager = ctx.Manager()
-            self._isolated_cancellation_map = self._process_manager.dict()
+            try:
+                self._process_executor = ProcessPoolExecutor(max_workers=1, mp_context=ctx)
+                self._process_manager = ctx.Manager()
+                self._isolated_cancellation_map = self._process_manager.dict()
+            except Exception:
+                # The executor or manager may already exist. Transfer any
+                # partial resources to the reaper before preserving the error.
+                try:
+                    self._teardown_process_executor_locked()
+                except Exception:
+                    logger.exception("AtomicTaskManager: secondary process setup cleanup failure")
+                raise
             # Create a pool generation for this executor.
             gen = PoolGeneration(
                 state=GenerationState.ACTIVE,
@@ -291,7 +339,7 @@ class AtomicTaskManager:
             logger.info("AtomicTaskManager: Initialized process executor for OCR isolation")
         return self._process_executor
 
-    def _teardown_process_executor_locked(self) -> None:
+    def _teardown_process_executor_locked(self, *, submission_uncertain: bool = False) -> None:
         """Detach the current generation. The reaper performs teardown outside the lock."""
         gen = self._pool_generation
         if gen is None:
@@ -304,6 +352,7 @@ class AtomicTaskManager:
             )
         gen.state = GenerationState.DRAINING
         gen.owner = self._reaper
+        gen.submission_uncertain = gen.submission_uncertain or submission_uncertain
         self._process_executor = None
         self._process_manager = None
         self._isolated_cancellation_map = None
@@ -378,7 +427,7 @@ class AtomicTaskManager:
                 )
                 self._reservations[new_task_id] = reservation
                 self._terminal_store.add(new_task_id, lane, "rejected", "admission_closed")
-                return new_task_id
+                raise RuntimeError("Task admission is closed")
 
             reservation = SubmissionReservation(
                 task_id=new_task_id,
@@ -391,8 +440,6 @@ class AtomicTaskManager:
             self._reservations[new_task_id] = reservation
             self._in_flight_count += 1
 
-            current_cancellable = Gio.Cancellable.new()
-            reservation.cancellable = current_cancellable
             task_record = TaskRecord(
                 task_id=new_task_id,
                 lane=lane,
@@ -403,35 +450,39 @@ class AtomicTaskManager:
                 callback=callback,
                 errorback=errorback,
                 on_superseded=on_superseded,
-                cancellable=current_cancellable,
             )
             self._task_records[new_task_id] = task_record
 
+            submitting = False
             try:
+                current_cancellable = Gio.Cancellable.new()
+                reservation.cancellable = current_cancellable
+                task_record.cancellable = current_cancellable
                 executor = self._ensure_process_executor_locked()
                 shared_map = self._isolated_cancellation_map
                 if shared_map is None:
                     raise RuntimeError("Process cancellation channel is unavailable")
                 shared_map[new_task_id] = False
+                shared_map[f"admission:{new_task_id}"] = False
                 previous = self._lanes.get(lane)
                 old_task_id = previous.task_id if previous is not None else None
+                submitting = True
                 future = executor.submit(_isolated_process_worker, command, args, new_task_id, shared_map)
             except Exception as exc:
-                reservation.state = SubmissionState.FAILED_SUBMIT
-                reservation.error = exc
-                task_record.admission = AdmissionState.REJECTED
-                task_record.submission = SubmissionState.FAILED_SUBMIT
-                task_record.execution = ExecutionState.EXECUTION_FAILED
-                task_record.error = exc
-                task_record.completed_at = time.monotonic()
                 if shared_map is not None:
+                    for key in (f"admission:{new_task_id}", new_task_id):
+                        try:
+                            shared_map.pop(key, None)
+                        except Exception:
+                            logger.exception("AtomicTaskManager: secondary cancellation-map cleanup failure")
+                if executor is not None and executor is self._process_executor:
                     try:
-                        shared_map.pop(new_task_id, None)
-                    except (KeyError, BrokenProcessPool, RuntimeError, OSError):
-                        pass
-                self._transfer_to_reconciler_locked(reservation)
+                        self._teardown_process_executor_locked(submission_uncertain=submitting)
+                    except Exception:
+                        logger.exception("AtomicTaskManager: secondary process pool cleanup failure")
+                self._fail_submission_locked(reservation, task_record, exc)
                 logger.exception("AtomicTaskManager: isolated task submission failed")
-                return new_task_id
+                raise
 
             reservation.state = SubmissionState.ACCEPTED
             reservation.executor_ref = executor
@@ -441,6 +492,12 @@ class AtomicTaskManager:
             task_record.submission = SubmissionState.ACCEPTED
             task_record.execution = ExecutionState.QUEUED
             task_record.submitted_at = time.monotonic()
+            try:
+                shared_map[f"admission:{new_task_id}"] = True
+            except Exception:
+                # The backend accepted the Future. If publication failed,
+                # the worker's bounded wait will report an execution error.
+                logger.exception("AtomicTaskManager: unable to publish isolated admission")
             self._commit_supersession(lane, new_task_id, admission_seq)
             owns_lane = self._lanes.get(lane) is not None and self._lanes[lane].task_id == new_task_id
             if old_task_id and owns_lane:
@@ -482,9 +539,11 @@ class AtomicTaskManager:
                 # Future completion and UI delivery are independent. Even an
                 # IPC or dispatch failure must leave the reservation reconciled.
                 try:
-                    shared_map.pop(new_task_id, None)
-                except (BrokenProcessPool, RuntimeError, OSError):
-                    logger.warning("AtomicTaskManager: unable to remove isolated cancellation entry")
+                    for key in (f"admission:{new_task_id}", new_task_id):
+                        try:
+                            shared_map.pop(key, None)
+                        except Exception:
+                            logger.exception("AtomicTaskManager: unable to remove isolated cancellation entry")
                 finally:
                     self._transfer_to_reconciler(reservation)
             self._schedule_dispatch(task_record, callback, errorback)
@@ -533,7 +592,7 @@ class AtomicTaskManager:
                 )
                 self._reservations[new_task_id] = reservation
                 self._terminal_store.add(new_task_id, lane, "rejected", "admission_closed")
-                return new_task_id
+                raise RuntimeError("Task admission is closed")
 
             reservation = SubmissionReservation(
                 task_id=new_task_id,
@@ -546,8 +605,6 @@ class AtomicTaskManager:
             self._reservations[new_task_id] = reservation
             self._in_flight_count += 1
 
-            current_cancellable = Gio.Cancellable.new()
-            reservation.cancellable = current_cancellable
             task_record = TaskRecord(
                 task_id=new_task_id,
                 lane=lane,
@@ -558,17 +615,18 @@ class AtomicTaskManager:
                 callback=callback,
                 errorback=errorback,
                 on_superseded=on_superseded,
-                cancellable=current_cancellable,
             )
             self._task_records[new_task_id] = task_record
 
-            executor = self._executor
-            if executor is None:
-                executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="AnuraAtomicWorker")
-                self._executor = executor
-            reservation.executor_ref = executor
-
             try:
+                current_cancellable = Gio.Cancellable.new()
+                reservation.cancellable = current_cancellable
+                task_record.cancellable = current_cancellable
+                executor = self._executor
+                if executor is None:
+                    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="AnuraAtomicWorker")
+                    self._executor = executor
+                reservation.executor_ref = executor
                 future = executor.submit(
                     self._run_task,
                     command,
@@ -582,16 +640,9 @@ class AtomicTaskManager:
                     pass_task_id,
                 )
             except Exception as exc:
-                reservation.state = SubmissionState.FAILED_SUBMIT
-                reservation.error = exc
-                task_record.admission = AdmissionState.REJECTED
-                task_record.submission = SubmissionState.FAILED_SUBMIT
-                task_record.execution = ExecutionState.EXECUTION_FAILED
-                task_record.error = exc
-                task_record.completed_at = time.monotonic()
-                self._transfer_to_reconciler_locked(reservation)
+                self._fail_submission_locked(reservation, task_record, exc)
                 logger.exception("AtomicTaskManager: thread task submission failed")
-                return new_task_id
+                raise
 
             reservation.state = SubmissionState.ACCEPTED
             reservation.future = future
@@ -660,7 +711,7 @@ class AtomicTaskManager:
                 )
                 self._reservations[new_task_id] = reservation
                 self._terminal_store.add(new_task_id, lane, "rejected", "admission_closed")
-                return new_task_id
+                raise RuntimeError("Task admission is closed")
 
             reservation = SubmissionReservation(
                 task_id=new_task_id,
@@ -670,8 +721,6 @@ class AtomicTaskManager:
             )
             self._reservations[new_task_id] = reservation
             self._in_flight_count += 1
-            cancellable = Gio.Cancellable.new()
-            reservation.cancellable = cancellable
             record = TaskRecord(
                 task_id=new_task_id,
                 lane=lane,
@@ -681,7 +730,6 @@ class AtomicTaskManager:
                 callback=callback,
                 errorback=errorback,
                 on_superseded=on_superseded,
-                cancellable=cancellable,
             )
             self._task_records[new_task_id] = record
             reservation.state = SubmissionState.SUBMITTING
@@ -694,19 +742,15 @@ class AtomicTaskManager:
                     self._run_task(command, args, new_task_id, lane, cancellable, callback, errorback, on_superseded)
 
             try:
+                cancellable = Gio.Cancellable.new()
+                reservation.cancellable = cancellable
+                record.cancellable = cancellable
                 thread = threading.Thread(target=run_after_admission, name=f"AnuraDaemonTask-{lane}", daemon=True)
                 thread.start()
             except Exception as exc:
-                reservation.state = SubmissionState.FAILED_SUBMIT
-                reservation.error = exc
-                record.admission = AdmissionState.REJECTED
-                record.submission = SubmissionState.FAILED_SUBMIT
-                record.execution = ExecutionState.EXECUTION_FAILED
-                record.error = exc
-                record.completed_at = time.monotonic()
-                self._transfer_to_reconciler_locked(reservation)
+                self._fail_submission_locked(reservation, record, exc)
                 logger.exception("AtomicTaskManager: daemon task submission failed")
-                return new_task_id
+                raise
 
             self._daemon_threads[new_task_id] = thread
             reservation.state = SubmissionState.ACCEPTED
@@ -736,6 +780,10 @@ class AtomicTaskManager:
         with self._state_lock:
             record = self._task_records.get(task_id)
             if record is not None:
+                # An executor can enqueue work before submit() fails while
+                # starting a worker. Admission is committed under this lock.
+                if record.admission is not AdmissionState.ACCEPTED:
+                    return
                 record.execution = ExecutionState.RUNNING
         try:
             # Check for cancellation before executing the command.
