@@ -105,7 +105,11 @@ def assert_accepted_once(manager, task):
     return record
 
 
+@pytest.mark.timeout(60)
 def test_admission_publication_failure_before_write(setup_manager, tmp_path):
+    # The real worker waits up to 30 seconds for admission=False to resolve.
+    # Give this test additional time for worker completion and GLib callback delivery;
+    # the workflow-wide pytest timeout is otherwise also 30 seconds.
     manager, generation, entered, started, release = setup_manager
     install_map(manager, "before", entered, started)
     successes, errors = [], []
