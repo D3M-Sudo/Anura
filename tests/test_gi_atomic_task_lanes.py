@@ -148,12 +148,16 @@ def test_broken_pool_from_a_replaced_executor_is_ignored(manager):
 def test_broken_pool_tears_down_the_failed_executor(manager):
     """#526: the pool that actually failed is still reset."""
     failed = MagicMock()
+    shutdown_requested = threading.Event()
+    failed.shutdown.side_effect = lambda **_: shutdown_requested.set()
     manager._process_executor = failed
 
     manager._handle_broken_pool(failed)
 
     assert manager._process_executor is None
+    assert shutdown_requested.wait(3)
     failed.shutdown.assert_called_once()
+    manager._reaper.stop()
 
 
 def test_cancel_all_lanes_cancels_every_lane(manager):
