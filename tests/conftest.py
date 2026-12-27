@@ -358,6 +358,19 @@ def tmp_tessdata(tmp_path):
     return tessdata
 
 
+@pytest.fixture
+def mock_ocr_notifications(headless_gi_mocks, monkeypatch):
+    """Keep OCR controller tests from sending notifications to the desktop."""
+    from unittest.mock import MagicMock
+
+    import anura.controllers.ocr_controller as ocr_controller
+
+    service = MagicMock(name="ocr_notification_service")
+    service.is_available.return_value = True
+    monkeypatch.setattr(ocr_controller, "get_notification_service", lambda: service)
+    return service
+
+
 @pytest.fixture(autouse=True)
 def isolate_env(monkeypatch, tmp_path):
     """Isolate tests from the real user environment.

@@ -207,14 +207,31 @@ def test_submission_after_shutdown_raises_without_errorback(manager, method):
 
 
 def test_submission_failure_serializes_with_shutdown(manager):
-    entered, release, shutdown_started = threading.Event(), threading.Event(), threading.Event()
+    entered, release = threading.Event(), threading.Event()
+    shutdown_waiting, shutdown_acquired = threading.Event(), threading.Event()
     failure = RuntimeError("blocked submit")
     errors = []
+
+    class ObservedLock:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def __enter__(self):
+            is_shutdown = threading.current_thread() is closer
+            if is_shutdown:
+                shutdown_waiting.set()
+            self.lock.acquire()
+            if is_shutdown:
+                shutdown_acquired.set()
+            return self
+
+        def __exit__(self, *_args):
+            self.lock.release()
 
     class BlockingFailure(ControlledExecutor):
         def submit(self, *args):
             entered.set()
-            assert release.wait(3)
+            assert release.wait(20)
             raise failure
 
     manager._executor = BlockingFailure()
@@ -226,19 +243,29 @@ def test_submission_failure_serializes_with_shutdown(manager):
             errors.append(exc)
 
     def shutdown():
-        shutdown_started.set()
         manager.shutdown()
 
     submitter = threading.Thread(target=submit)
     closer = threading.Thread(target=shutdown)
-    submitter.start()
-    assert entered.wait(3)
-    closer.start()
-    assert shutdown_started.wait(3)
-    release.set()
-    submitter.join(3)
-    closer.join(3)
+    manager._state_lock = ObservedLock(manager._state_lock)
+    try:
+        submitter.start()
+        assert entered.wait(10)
+        closer.start()
+        assert shutdown_waiting.wait(10)
+        assert not shutdown_acquired.is_set()
+        print("shutdown attempting lock; acquired=False while submitter holds it")
+        release.set()
+        assert shutdown_acquired.wait(10)
+        print("shutdown acquired lock after submitter release")
+    finally:
+        release.set()
+        if submitter.ident is not None:
+            submitter.join(10)
+        if closer.ident is not None:
+            closer.join(10)
     assert not submitter.is_alive() and not closer.is_alive()
+    print("submitter and shutdown threads joined")
     assert errors == [failure]
     assert_failed(manager, failure)
 

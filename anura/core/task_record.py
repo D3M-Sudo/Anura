@@ -125,10 +125,12 @@ class Reaper:
                         *([manager_thread] if manager_thread is not None else []),
                         *(workers or {}).values(),
                     ]
+                    # shutdown() also clears _processes for a previously used
+                    # pool. Only accept None when no work was ever queued.
                     unused_pool = (
                         isinstance(gen.executor, ProcessPoolExecutor)
                         and manager_thread is None
-                        and workers == {}
+                        and (workers == {} or (workers is None and getattr(gen.executor, "_queue_count", None) == 0))
                         and not gen.submission_uncertain
                     )
                     gen.shutdown_attempted = True
