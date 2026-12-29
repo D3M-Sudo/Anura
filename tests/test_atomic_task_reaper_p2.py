@@ -72,6 +72,7 @@ def test_failed_cancellation_map_releases_real_unused_pool(monkeypatch):
         assert_manager_exited(observed["process"])
         assert generation.executor is None and generation.process_manager is None
         assert generation not in manager._reaper.generations()
+        assert len(manager._reservations) == 1, "expected one failed submission reservation"
         assert all(r.state == SubmissionState.FAILED_SUBMIT for r in manager._reservations.values())
         print(
             f"manager_pid={observed['pid']} alive_before=True exitcode={observed['process'].exitcode} "
