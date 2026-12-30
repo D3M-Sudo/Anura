@@ -152,12 +152,16 @@ def test_broken_pool_tears_down_the_failed_executor(manager):
     failed.shutdown.side_effect = lambda **_: shutdown_requested.set()
     manager._process_executor = failed
 
-    manager._handle_broken_pool(failed)
+    try:
+        manager._handle_broken_pool(failed)
 
-    assert manager._process_executor is None
-    assert shutdown_requested.wait(3)
-    failed.shutdown.assert_called_once()
-    manager._reaper.stop()
+        assert manager._process_executor is None
+        assert shutdown_requested.wait(3)
+        failed.shutdown.assert_called_once()
+    finally:
+        manager._reaper.stop()
+    reaper_thread = manager._reaper._thread
+    assert reaper_thread is None or not reaper_thread.is_alive()
 
 
 def test_cancel_all_lanes_cancels_every_lane(manager):

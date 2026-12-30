@@ -269,7 +269,8 @@ def application_shutdown_method(manager, monkeypatch):
 
     import anura.core.atomic_task_manager as task_module
 
-    tree = ast.parse(Path("anura/main.py").read_text())
+    main_path = Path(__file__).resolve().parents[1] / "anura" / "main.py"
+    tree = ast.parse(main_path.read_text(encoding="utf-8"), filename=str(main_path))
     application = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AnuraApplication")
     method = next(n for n in application.body if isinstance(n, ast.FunctionDef) and n.name == "do_shutdown")
     module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
@@ -280,7 +281,7 @@ def application_shutdown_method(manager, monkeypatch):
         "logger": MagicMock(),
         "Adw": SimpleNamespace(Application=SimpleNamespace(do_shutdown=lambda _: finished.set())),
     }
-    exec(compile(module, "anura/main.py", "exec"), namespace)
+    exec(compile(module, str(main_path), "exec"), namespace)
     monkeypatch.setattr(task_module, "get_atomic_manager", lambda: manager)
     app = SimpleNamespace(backend=None, _cleanup_services=lambda: None, teardown_all=lambda: None)
     return lambda: namespace["do_shutdown"](app), finished
