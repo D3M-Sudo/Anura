@@ -5,6 +5,7 @@ import threading
 from unittest.mock import MagicMock
 
 import pytest
+from task_lifecycle_observer import observed_records, observed_reservations
 
 pytest.importorskip("gi")
 
@@ -45,20 +46,20 @@ def install_backend(manager, monkeypatch, method, backend):
 
 
 def assert_failed(manager, exc, previous=None):
-    failed = [r for r in manager._reservations.values() if r.state == SubmissionState.FAILED_SUBMIT]
+    failed = [r for r in observed_reservations(manager).values() if r.state == SubmissionState.FAILED_SUBMIT]
     assert len(failed) == 1
     reservation = failed[0]
     assert reservation.error is exc
     assert reservation.reconciliation == ReconciliationState.RECONCILED
     assert reservation.counter_decremented
-    record = manager._task_records[reservation.task_id]
+    record = observed_records(manager)[reservation.task_id]
     assert record.admission == AdmissionState.REJECTED
     assert record.submission == SubmissionState.FAILED_SUBMIT
     assert record.execution == ExecutionState.EXECUTION_FAILED
     assert record.error is exc
     manager._transfer_to_reconciler(reservation)
     assert manager._in_flight_count == 0
-    assert all(r.reconciliation == ReconciliationState.RECONCILED for r in manager._reservations.values())
+    assert all(r.reconciliation == ReconciliationState.RECONCILED for r in observed_reservations(manager).values())
     if previous is not None:
         assert manager._current_lane_task_id("default") == previous
         assert not manager.is_cancelled(previous)
@@ -182,8 +183,8 @@ def test_successful_submission_and_execution_error_remain_distinct(manager, monk
         raise failure
 
     task = getattr(manager, method)(fail, errorback=lambda exc, tb: errors.append(exc))
-    record = manager._task_records[task]
-    assert manager._reservations[task].state == SubmissionState.ACCEPTED
+    record = observed_records(manager)[task]
+    assert observed_reservations(manager)[task].state == SubmissionState.ACCEPTED
     if method == "execute":
         backend.work()
     elif method == "execute_isolated":
@@ -203,7 +204,7 @@ def test_submission_after_shutdown_raises_without_errorback(manager, method):
         getattr(manager, method)(lambda: None, errorback=lambda *args: errors.append(args))
     assert errors == []
     assert manager._in_flight_count == 0
-    assert all(r.reconciliation == ReconciliationState.RECONCILED for r in manager._reservations.values())
+    assert all(r.reconciliation == ReconciliationState.RECONCILED for r in observed_reservations(manager).values())
 
 
 def test_submission_failure_serializes_with_shutdown(manager):
@@ -299,11 +300,11 @@ def test_successful_submission_delivers_result(manager, monkeypatch, method):
     elif method == "execute_isolated":
         backend.future.set_result(42)
     assert scheduled.wait(3)
-    record = manager._task_records[task]
+    record = observed_records(manager)[task]
     manager._dispatch_callback((record, record.callback, record.errorback))
     assert results == [42]
     assert errors == []
-    assert manager._reservations[task].state == SubmissionState.ACCEPTED
+    assert observed_reservations(manager)[task].state == SubmissionState.ACCEPTED
     assert manager._in_flight_count == 0
 
 
@@ -325,3 +326,6 @@ def test_enqueued_work_cannot_run_after_submit_raises(manager):
     assert commands == []
     assert errors == []
     assert_failed(manager, failure)
+
+
+pytestmark = pytest.mark.usefixtures("observe_task_lifecycle")

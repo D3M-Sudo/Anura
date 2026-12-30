@@ -7,6 +7,7 @@ import time
 from unittest.mock import MagicMock
 
 import pytest
+from task_lifecycle_observer import observed_records, observed_reservations
 
 pytest.importorskip("gi")
 
@@ -93,7 +94,7 @@ def test_isolated_submit_enqueue_then_raise_does_not_execute_rejected_work(manag
     assert calls == ["rejected"]
     assert not marker.exists()
     assert manager._in_flight_count == 0
-    assert all(r.reconciliation == ReconciliationState.RECONCILED for r in manager._reservations.values())
+    assert all(r.reconciliation == ReconciliationState.RECONCILED for r in observed_reservations(manager).values())
 
 
 def test_isolated_generic_submit_failure_transfers_untrusted_pool_to_reaper(manager, monkeypatch):
@@ -134,7 +135,7 @@ def test_isolated_submit_failure_preserves_original_exception_after_pool_teardow
     with pytest.raises(RuntimeError) as caught:
         manager.execute_isolated(lambda: None)
     assert caught.value is failure
-    (reservation,) = manager._reservations.values()
+    (reservation,) = observed_reservations(manager).values()
     assert reservation.error is failure
     assert reservation.state == SubmissionState.FAILED_SUBMIT
     assert reservation.reconciliation == ReconciliationState.RECONCILED
@@ -182,7 +183,7 @@ def test_real_process_pool_submit_failure_after_worker_received_work(manager, mo
     monkeypatch.setattr(task_module, "ProcessPoolExecutor", ProcessPoolExecutor)
     monkeypatch.setattr(task_module, "_isolated_process_worker", _isolated_process_worker)
     task = manager.execute_isolated(write_marker, args=(str(tmp_path / "accepted-command"),))
-    assert manager._task_records[task].future.result(timeout=12) == 42
+    assert observed_records(manager)[task].future.result(timeout=12) == 42
     assert (tmp_path / "accepted-command").exists()
     report = manager.shutdown_and_drain(12)
     assert report.termination_proven
@@ -222,7 +223,7 @@ def test_real_process_pool_submit_failure_during_worker_start_is_recoverable(man
         monkeypatch.setattr(task_module, "ProcessPoolExecutor", ProcessPoolExecutor)
         task = manager.execute_isolated(write_marker, args=(str(tmp_path / "accepted-command"),))
         replacement = manager._pool_generation
-        assert manager._task_records[task].future.result(timeout=12) == 42
+        assert observed_records(manager)[task].future.result(timeout=12) == 42
         assert (tmp_path / "accepted-command").exists()
         assert replacement is not generation
         manager.shutdown()
@@ -235,3 +236,6 @@ def test_real_process_pool_submit_failure_during_worker_start_is_recoverable(man
             ipc_manager.shutdown()
     assert ipc.exitcode == 0
     assert process_identity(ipc.pid) is None
+
+
+pytestmark = pytest.mark.usefixtures("observe_task_lifecycle")

@@ -6,6 +6,7 @@ import threading
 from unittest.mock import MagicMock
 
 import pytest
+from task_lifecycle_observer import observed_records, observed_reservations
 
 pytest.importorskip("gi")
 
@@ -147,7 +148,7 @@ def isolated(manager, monkeypatch):
     monkeypatch.setattr(manager, "_ensure_process_executor_locked", lambda: pool)
     monkeypatch.setattr(manager, "_schedule_dispatch", lambda *args: None)
     task = manager.execute_isolated(lambda: None)
-    return pool.future, manager._reservations[task]
+    return pool.future, observed_reservations(manager)[task]
 
 
 def assert_reconciled(manager, reservation):
@@ -341,7 +342,7 @@ def test_real_spawn_pool_and_syncmanager_release(manager):
     task_id = manager.execute_isolated(isolated_add, args=(41,))
     generation = manager._pool_generation
     ipc_process = generation.process_manager._process
-    future = manager._task_records[task_id].future
+    future = observed_records(manager)[task_id].future
     completed = threading.Event()
     future.add_done_callback(lambda _: completed.set())
     assert future.result(timeout=15) == 42
@@ -353,7 +354,7 @@ def test_real_spawn_pool_and_syncmanager_release(manager):
     assert not ipc_process.is_alive()
     assert report.ipc_released
     assert report.termination_proven
-    assert manager._reservations[task_id].reconciliation == ReconciliationState.RECONCILED
+    assert observed_reservations(manager)[task_id].reconciliation == ReconciliationState.RECONCILED
 
 
 def test_teardown_retry_preserves_handles_after_partial_shutdown_failure():
@@ -410,7 +411,7 @@ def dispatch_record(manager):
     from anura.core.task_record import ExecutionState, TaskRecord
 
     record = TaskRecord(task_id="dispatch", execution=ExecutionState.EXECUTION_FINISHED)
-    manager._task_records[record.task_id] = record
+    observed_records(manager)[record.task_id] = record
     return record
 
 
@@ -546,8 +547,11 @@ def test_schedule_dispatch_failure_preserves_isolated_reconciliation(manager, mo
     manager._isolated_cancellation_map = {}
     monkeypatch.setattr(manager, "_ensure_process_executor_locked", lambda: pool)
     task = manager.execute_isolated(lambda: None)
-    reservation = manager._reservations[task]
+    reservation = observed_reservations(manager)[task]
     failing_glib(monkeypatch, "attach")
     pool.future.set_result("ok")
     assert_reconciled(manager, reservation)
-    assert_dispatch_failed(manager, manager._task_records[task])
+    assert_dispatch_failed(manager, observed_records(manager)[task])
+
+
+pytestmark = pytest.mark.usefixtures("observe_task_lifecycle")

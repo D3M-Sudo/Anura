@@ -413,6 +413,8 @@ class TaskRecord:
 
     # Finalization
     finalized: bool = False
+    worker_finished: bool = False
+    cancellation_map: Any = field(default=None, repr=False)
 
 
 @dataclass
@@ -467,6 +469,7 @@ class TerminalTaskStore:
 
     def get(self, task_id: str) -> dict | None:
         with self._lock:
+            self._cleanup_expired()
             return self._entries.get(task_id)
 
     def _cleanup_expired(self) -> None:

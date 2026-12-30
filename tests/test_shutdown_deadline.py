@@ -11,7 +11,11 @@ blocked until the TTS generation finished its sequential gTTS requests (up to
 pool workers at interpreter exit, so the process could outlive the window.
 """
 
+from importlib.util import find_spec
 from pathlib import Path
+import threading
+
+import pytest
 
 
 def _manager_source() -> str:
@@ -25,15 +29,6 @@ def _method_body(name: str, source: str) -> str:
     return rest if end == -1 else rest[:end]
 
 
-def _code_only(body: str) -> str:
-    """Strip the docstring so prose about a removed call is not matched."""
-    start = body.find('"""')
-    end = body.find('"""', start + 3)
-    if start == -1 or end == -1:
-        return body
-    return body[:start] + body[end + 3 :]
-
-
 def test_tts_runs_on_a_daemon_thread():
     daemon_body = _method_body("execute_daemon", _manager_source())
     tts = Path("anura/controllers/tts_controller.py").read_text(encoding="utf-8")
@@ -45,8 +40,30 @@ def test_tts_runs_on_a_daemon_thread():
 
 
 def test_shutdown_cancels_lanes_without_waiting():
-    body = _code_only(_method_body("shutdown", _manager_source()))
+    if find_spec("gi") is None:
+        pytest.skip("PyGObject is unavailable")
+    from anura.core.atomic_task_manager import AtomicTaskManager
 
-    assert "self.cancel_all_lanes()" in body
-    assert "thread_executor.shutdown(wait=False, cancel_futures=True)" in body
-    assert "thread_executor.shutdown(wait=True" not in body
+    manager = AtomicTaskManager()
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def work():
+        entered.set()
+        assert release.wait(10)
+
+    task = manager.execute(work, lane="shutdown")
+    assert entered.wait(5)
+
+    def close():
+        manager.shutdown()
+        closed.set()
+
+    closer = threading.Thread(target=close)
+    closer.start()
+    try:
+        assert closed.wait(5), "shutdown waited for the blocked worker"
+        assert manager.is_cancelled(task)
+    finally:
+        release.set()
+        closer.join(10)
+        manager.shutdown_and_drain(10)

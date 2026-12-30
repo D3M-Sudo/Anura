@@ -9,6 +9,7 @@ import threading
 import time
 
 import pytest
+from task_lifecycle_observer import observed_reservations
 
 pytest.importorskip("gi")
 
@@ -72,8 +73,8 @@ def test_failed_cancellation_map_releases_real_unused_pool(monkeypatch):
         assert_manager_exited(observed["process"])
         assert generation.executor is None and generation.process_manager is None
         assert generation not in manager._reaper.generations()
-        assert len(manager._reservations) == 1, "expected one failed submission reservation"
-        assert all(r.state == SubmissionState.FAILED_SUBMIT for r in manager._reservations.values())
+        assert len(observed_reservations(manager)) == 1, "expected one failed submission reservation"
+        assert all(r.state == SubmissionState.FAILED_SUBMIT for r in observed_reservations(manager).values())
         print(
             f"manager_pid={observed['pid']} alive_before=True exitcode={observed['process'].exitcode} "
             f"generation={generation.state} workers=0 registered=False"
@@ -136,3 +137,6 @@ def test_shutdown_pool_with_prior_work_retains_unproven_resources():
             assert not manager_thread.is_alive()
         executor.shutdown(wait=True)
         sync_manager.shutdown()
+
+
+pytestmark = pytest.mark.usefixtures("observe_task_lifecycle")

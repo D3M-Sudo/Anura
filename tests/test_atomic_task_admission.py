@@ -4,6 +4,7 @@ from concurrent.futures import Future
 import threading
 
 import pytest
+from task_lifecycle_observer import observed_records, observed_reservations
 
 pytest.importorskip("gi")
 
@@ -93,7 +94,7 @@ def test_admission_and_submit_are_serialized_against_shutdown():
     assert not worker.is_alive()
     assert not closer.is_alive()
     task_id = submitted["task_id"]
-    reservation = manager._reservations[task_id]
+    reservation = observed_reservations(manager)[task_id]
     assert reservation.state is SubmissionState.ACCEPTED
     assert reservation.reconciliation is ReconciliationState.RECONCILED
     assert manager._manager_state is ManagerState.SHUTDOWN
@@ -108,14 +109,14 @@ def test_stale_accepted_submission_cannot_take_lane_ownership():
     stale_cancellable = Gio.Cancellable.new()
     manager._lanes["ocr"] = _Lane(current_id, current_cancellable)
     manager._latest_admitted_seq["ocr"] = 2
-    manager._reservations[stale_id] = SubmissionReservation(
+    observed_reservations(manager)[stale_id] = SubmissionReservation(
         task_id=stale_id,
         lane="ocr",
         admission_seq=1,
         state=SubmissionState.ACCEPTED,
     )
-    manager._reservations[stale_id].cancellable = stale_cancellable
-    manager._task_records[stale_id] = TaskRecord(
+    observed_reservations(manager)[stale_id].cancellable = stale_cancellable
+    observed_records(manager)[stale_id] = TaskRecord(
         task_id=stale_id,
         lane="ocr",
         admission_seq=1,
@@ -126,12 +127,13 @@ def test_stale_accepted_submission_cannot_take_lane_ownership():
     )
 
     with manager._state_lock:
-        manager._commit_supersession("ocr", stale_id, 1)
+        signals = manager._commit_supersession("ocr", stale_id, 1)
+    manager._send_local_cancellations(signals)
 
     assert manager._lanes["ocr"].task_id == current_id
     assert not current_cancellable.is_cancelled()
     assert stale_cancellable.is_cancelled()
-    assert manager._task_records[stale_id].delivery is DeliveryState.SUPERSEDED
+    assert observed_records(manager)[stale_id].delivery is DeliveryState.SUPERSEDED
     manager.shutdown()
 
 
@@ -150,7 +152,7 @@ def test_dispatch_uses_default_errorback_when_none_is_supplied(monkeypatch):
         error=error,
         traceback_str="controlled traceback",
     )
-    manager._task_records[task_id] = record
+    observed_records(manager)[task_id] = record
     manager._lanes["ocr"] = _Lane(task_id, cancellable)
     reported = []
     monkeypatch.setattr(manager, "_default_errorback", lambda exc, tb: reported.append((exc, tb)))
@@ -198,7 +200,7 @@ def test_isolated_submit_failure_preserves_previous_lane_owner(monkeypatch):
 
     with pytest.raises(RuntimeError, match="controlled submit rejection") as failure:
         manager.execute_isolated(lambda: None, lane="ocr")
-    (reservation,) = manager._reservations.values()
+    (reservation,) = observed_reservations(manager).values()
     new_id = reservation.task_id
 
     assert manager._lanes["ocr"].task_id == current_id
@@ -228,8 +230,8 @@ def test_concurrent_thread_admissions_commit_in_serialized_order():
 
     assert not first.is_alive()
     assert not second.is_alive()
-    first_record = manager._task_records[task_ids["first"]]
-    second_record = manager._task_records[task_ids["second"]]
+    first_record = observed_records(manager)[task_ids["first"]]
+    second_record = observed_records(manager)[task_ids["second"]]
     assert first_record.admission_seq < second_record.admission_seq
     assert manager._current_lane_task_id("ocr") == task_ids["second"]
     assert manager.is_cancelled(task_ids["first"])
@@ -246,10 +248,13 @@ def test_isolated_success_supersedes_only_after_executor_accepts(monkeypatch):
     monkeypatch.setattr(manager, "_ensure_process_executor_locked", lambda: accepting)
 
     new_id = manager.execute_isolated(lambda: None, lane="ocr")
-    reservation = manager._reservations[new_id]
+    reservation = observed_reservations(manager)[new_id]
 
     assert reservation.state is SubmissionState.ACCEPTED
     assert reservation.reconciliation is ReconciliationState.RECONCILED
     assert manager._current_lane_task_id("ocr") == new_id
     assert old_cancellable.is_cancelled()
     manager.shutdown()
+
+
+pytestmark = pytest.mark.usefixtures("observe_task_lifecycle")

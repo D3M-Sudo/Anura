@@ -37,6 +37,7 @@ import sys
 from unittest.mock import MagicMock
 
 import pytest
+from task_lifecycle_observer import observe_task_lifecycle as observe_task_lifecycle
 
 # ---------------------------------------------------------------------------
 # Pillar 2 — Set CI mode flag early, at module level, so downstream code

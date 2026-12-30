@@ -4,12 +4,13 @@ from concurrent.futures import Future
 import threading
 
 import pytest
+from task_lifecycle_observer import observed_records, observed_reservations
 
 pytest.importorskip("gi")
 
 from gi.repository import Gio
 
-from anura.core.atomic_task_manager import AtomicTaskManager
+from anura.core.atomic_task_manager import AtomicTaskManager, _Lane
 from anura.core.task_record import (
     CallbackState,
     ExecutionState,
@@ -200,7 +201,7 @@ def test_daemon_record_exists_before_worker_starts(manager, monkeypatch):
 
     def start(thread):
         if thread.name.startswith("AnuraDaemonTask"):
-            seen.append(bool(manager._task_records))
+            seen.append(bool(observed_records(manager)))
         original(thread)
 
     monkeypatch.setattr(threading.Thread, "start", start)
@@ -227,9 +228,9 @@ def test_daemon_thread_start_failure_reconciles_reservation(manager, monkeypatch
     monkeypatch.setattr(threading.Thread, "start", fail)
     with pytest.raises(RuntimeError, match="controlled start failure"):
         manager.execute_daemon(lambda: None)
-    (task,) = manager._reservations
-    assert manager._reservations[task].counter_decremented
-    assert manager._task_records[task].execution == ExecutionState.EXECUTION_FAILED
+    (task,) = observed_reservations(manager)
+    assert observed_reservations(manager)[task].counter_decremented
+    assert observed_records(manager)[task].execution == ExecutionState.EXECUTION_FAILED
     assert manager._in_flight_count == 0
 
 
@@ -261,7 +262,7 @@ def test_daemon_concurrent_submission_preserves_lane_consistency(manager):
 
 def callback_record(manager, **kwargs):
     record = TaskRecord(task_id="task", execution=ExecutionState.EXECUTION_FINISHED, **kwargs)
-    manager._task_records["task"] = record
+    observed_records(manager)["task"] = record
     return record
 
 
@@ -284,7 +285,7 @@ def test_on_superseded_is_invoked_exactly_once(manager):
 def test_callback_delivery_and_supersession_are_mutually_exclusive(manager):
     seen = []
     record = callback_record(manager, on_superseded=lambda _: seen.append("superseded"))
-    manager._lanes["default"] = type("Lane", (), {"task_id": "task", "cancellable": Gio.Cancellable.new()})()
+    manager._lanes["default"] = _Lane("task", Gio.Cancellable.new())
     manager._dispatch_callback((record, lambda _: seen.append("delivered"), None))
     manager._lanes.clear()
     manager._dispatch_callback((record, None, None))
@@ -325,7 +326,7 @@ def test_shutdown_report_counts_running_daemon_tasks(manager):
 
 
 def test_shutdown_report_separates_unreconciled_reservations(manager):
-    manager._reservations["pending"] = SubmissionReservation(task_id="pending")
+    observed_reservations(manager)["pending"] = SubmissionReservation(task_id="pending")
     report = manager.shutdown_and_drain()
     assert report.unresolved_submissions == 1
     assert report.daemon_pending == 0
@@ -333,7 +334,7 @@ def test_shutdown_report_separates_unreconciled_reservations(manager):
 
 def test_shutdown_report_counts_cancelled_and_failed_tasks_correctly(manager):
     for state in (ExecutionState.EXECUTION_CANCELLED, ExecutionState.EXECUTION_FAILED):
-        manager._task_records[state.value] = TaskRecord(execution=state)
+        observed_records(manager)[state.value] = TaskRecord(execution=state)
     assert manager.shutdown_and_drain().daemon_pending == 0
 
 
@@ -408,3 +409,6 @@ def test_real_process_pool_releases_ipc_after_termination(manager):
         assert report.termination_proven
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
+
+
+pytestmark = pytest.mark.usefixtures("observe_task_lifecycle")

@@ -6,6 +6,7 @@ import threading
 import time
 
 import pytest
+from task_lifecycle_observer import observed_records, observed_reservations
 
 pytest.importorskip("gi")
 
@@ -94,8 +95,8 @@ def install_map(manager, mode, entered, started):
 
 
 def assert_accepted_once(manager, task):
-    reservation = manager._reservations[task]
-    record = manager._task_records[task]
+    reservation = observed_reservations(manager)[task]
+    record = observed_records(manager)[task]
     assert reservation.state == SubmissionState.ACCEPTED
     assert record.admission == AdmissionState.ACCEPTED
     assert reservation.reconciliation == ReconciliationState.RECONCILED
@@ -185,8 +186,8 @@ def test_lost_publication_response_preserves_latest_wins(setup_manager, tmp_path
     )
     assert manager._current_lane_task_id("default") == second
     release.set()
-    first_record = manager._task_records[first]
-    second_record = manager._task_records[second]
+    first_record = observed_records(manager)[first]
+    second_record = observed_records(manager)[second]
     pump_until(
         lambda: (
             first_record.callback_reservation.state == CallbackState.SUPPRESSED
@@ -202,3 +203,6 @@ def test_lost_publication_response_preserves_latest_wins(setup_manager, tmp_path
     assert successes == ["completed"] and errors == [] and superseded == [first]
     assert_accepted_once(manager, first)
     assert_accepted_once(manager, second)
+
+
+pytestmark = pytest.mark.usefixtures("observe_task_lifecycle")
