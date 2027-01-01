@@ -164,7 +164,11 @@ class AtomicTaskManager:
         self._in_flight_count: int = 0
         self._rejected_submissions_count = 0
         self._last_shutdown_report: ShutdownReport | None = None
+        self._reaper_start_error: str | None = None
         self._retained_thread_executors: list[ThreadPoolExecutor] = []
+        self._thread_shutdown_pending: set[ThreadPoolExecutor] = set()
+        self._thread_shutdown_claimed: set[ThreadPoolExecutor] = set()
+        self._thread_shutdown_errors: dict[ThreadPoolExecutor, str] = {}
         self._daemon_threads: dict[str, threading.Thread] = {}
         self._init_lock = threading.Lock()
         # Initialize the reaper that manages retained resources.
@@ -434,6 +438,10 @@ class AtomicTaskManager:
         gen = self._pool_generation
         if gen is None:
             if self._process_executor is None and self._process_manager is None:
+                # A previous start attempt may have failed after ownership
+                # transferred. Revisit the registry on subsequent shutdowns.
+                if self._reaper_start_error is not None and self._reaper.generations():
+                    self._start_reaper_locked()
                 return
             gen = PoolGeneration(
                 executor=self._process_executor,
@@ -448,7 +456,21 @@ class AtomicTaskManager:
         self._isolated_cancellation_map = None
         self._pool_generation = None
         self._reaper.register(gen)
-        self._reaper.start()
+        self._start_reaper_locked()
+
+    def _start_reaper_locked(self) -> None:
+        """Keep registered resources owned if the background thread cannot start."""
+        try:
+            self._reaper.start()
+        except (RuntimeError, OSError) as exc:
+            self._reaper_start_error = f"Reaper start failed: {exc}"
+            logger.exception("AtomicTaskManager: Reaper start failed; resources remain registered")
+            for generation in self._reaper.generations():
+                if generation.state == GenerationState.DRAINING:
+                    generation.state = GenerationState.RETAINED
+                    generation.retained_reason = self._reaper_start_error
+        else:
+            self._reaper_start_error = None
 
     def _handle_broken_pool(self, failed_executor: ProcessPoolExecutor) -> None:
         """Reset the process pool only if it is still the one that failed (#526).
@@ -1216,17 +1238,28 @@ class AtomicTaskManager:
             self._executor = None
             if thread_executor is not None:
                 self._retained_thread_executors.append(thread_executor)
+                self._thread_shutdown_pending.add(thread_executor)
+            # Claim attempts under the lock so concurrent or reentrant shutdown
+            # calls cannot shut down the same executor at the same time.
+            attempts = self._thread_shutdown_pending - self._thread_shutdown_claimed
+            self._thread_shutdown_claimed.update(attempts)
             self._teardown_process_executor_locked()
 
         self._send_local_cancellations(signals)
-        warnings = []
-        if thread_executor is not None:
+        for executor in attempts:
             try:
-                thread_executor.shutdown(wait=False, cancel_futures=True)
+                executor.shutdown(wait=False, cancel_futures=True)
             except (RuntimeError, OSError) as exc:
-                warnings.append(f"Thread executor shutdown failed: {exc}")
-        with self._state_lock:
-            self._shutdown_warnings = getattr(self, "_shutdown_warnings", []) + warnings
+                with self._state_lock:
+                    self._thread_shutdown_errors[executor] = f"Thread executor shutdown failed: {exc}"
+                logger.exception("AtomicTaskManager: Thread executor shutdown failed")
+            else:
+                with self._state_lock:
+                    self._thread_shutdown_pending.discard(executor)
+                    self._thread_shutdown_errors.pop(executor, None)
+            finally:
+                with self._state_lock:
+                    self._thread_shutdown_claimed.discard(executor)
         self._shutdown_snapshot(0.0, time.monotonic())
 
     def shutdown_and_drain(self, timeout: float = 0.0) -> ShutdownReport:
@@ -1241,14 +1274,13 @@ class AtomicTaskManager:
     def _shutdown_snapshot(self, timeout: float, started: float | None = None) -> ShutdownReport:
         started = time.monotonic() if started is None else started
         deadline = started + timeout
-        warnings = getattr(self, "_shutdown_warnings", [])
         # Wait without holding the state lock so completion callbacks can proceed.
         while time.monotonic() < deadline:
             with self._state_lock:
                 pending_daemons = any(t.is_alive() for t in self._daemon_threads.values())
                 pending_threads = any(
                     any(t.is_alive() for t in getattr(e, "_threads", ())) for e in self._retained_thread_executors
-                )
+                ) or bool(self._thread_shutdown_pending)
             if not pending_daemons and not pending_threads and not self._reaper.generations():
                 break
             threading.Event().wait(min(0.01, max(0.0, deadline - time.monotonic())))
@@ -1260,7 +1292,11 @@ class AtomicTaskManager:
             retained_threads = []
             for executor in self._retained_thread_executors:
                 threads = getattr(executor, "_threads", None)
-                if threads is not None and all(not t.is_alive() for t in threads):
+                if (
+                    executor not in self._thread_shutdown_pending
+                    and threads is not None
+                    and all(not t.is_alive() for t in threads)
+                ):
                     released.append("thread_executor")
                 else:
                     retained_threads.append(executor)
@@ -1279,13 +1315,26 @@ class AtomicTaskManager:
                 )
             )
             pending = [r for r in self._reservations.values() if r.reconciliation is not ReconciliationState.RECONCILED]
+            pending_callbacks = sum(
+                r.callback_reservation.state in (CallbackState.RESERVED, CallbackState.QUEUED)
+                for r in self._task_records.values()
+            )
+            active_callbacks = sum(
+                r.callback_reservation.state == CallbackState.STARTED for r in self._task_records.values()
+            )
+            # Records remain owned until execution, reconciliation and callback
+            # delivery finish. Count each task once even if several are pending.
+            pending_ids = set(self._task_records) | {r.task_id for r in pending}
+            warnings = list(self._thread_shutdown_errors.values())
+            if self._reaper_start_error is not None and generations:
+                warnings.append(self._reaper_start_error)
             proven = not generations and not retained_threads and not self._daemon_threads and not active_futures
             report = ShutdownReport(
                 manager_state=self._manager_state.value,
                 outcome=ShutdownOutcome.CLEAN.value
-                if proven and not pending and not warnings
+                if proven and not pending_ids and not warnings
                 else ShutdownOutcome.DEGRADED.value,
-                pending_tasks=len(pending) + active_futures + daemon_pending,
+                pending_tasks=len(pending_ids),
                 active_futures=active_futures,
                 retained_generations=[g.generation_id for g in generations],
                 ipc_released=not any(
@@ -1304,6 +1353,8 @@ class AtomicTaskManager:
                 timeout_used=max(0.0, time.monotonic() - started) if timeout > 0 else 0.0,
                 resources_released=released,
                 warnings=warnings,
+                pending_callbacks=pending_callbacks,
+                active_callbacks=active_callbacks,
             )
             if proven:
                 report.resources_released.append("workers")

@@ -74,10 +74,10 @@ class Reaper:
             self._running = True
             if self._thread is not None:
                 return
-            self._thread = threading.Thread(target=self._run, name="AnuraReaper", daemon=True)
             try:
+                self._thread = threading.Thread(target=self._run, name="AnuraReaper", daemon=True)
                 self._thread.start()
-            except RuntimeError:
+            except (RuntimeError, OSError):
                 self._thread = None
                 self._running = False
                 raise
@@ -117,7 +117,6 @@ class Reaper:
             if gen.executor is not None and not gen.shutdown_requested:
                 # CPython clears these references during shutdown. Retain the
                 # handles first so a later pass can observe their termination.
-                unused_pool = False
                 if not gen.shutdown_attempted:
                     manager_thread = getattr(gen.executor, "_executor_manager_thread", None)
                     workers = getattr(gen.executor, "_processes", None)
@@ -127,7 +126,7 @@ class Reaper:
                     ]
                     # shutdown() also clears _processes for a previously used
                     # pool. Only accept None when no work was ever queued.
-                    unused_pool = (
+                    gen.unused_pool_proven = (
                         isinstance(gen.executor, ProcessPoolExecutor)
                         and manager_thread is None
                         and (workers == {} or (workers is None and getattr(gen.executor, "_queue_count", None) == 0))
@@ -136,7 +135,9 @@ class Reaper:
                     gen.shutdown_attempted = True
                 gen.executor.shutdown(wait=False, cancel_futures=True)
                 gen.shutdown_requested = True
-                if unused_pool:
+                # Preserve the observation across a failed shutdown attempt.
+                # CPython may clear its handles during shutdown itself.
+                if gen.unused_pool_proven:
                     gen.executor = None
 
             if gen.executor is not None:
@@ -419,7 +420,12 @@ class TaskRecord:
 
 @dataclass
 class ShutdownReport:
-    """Report produced by shutdown() describing what was accomplished."""
+    """Snapshot of shutdown progress.
+
+    termination_proven describes workers and owned resources, independently
+    of callback completion. pending_callbacks counts reserved or queued
+    dispatches, and active_callbacks counts callbacks currently executing.
+    """
 
     manager_state: str = "running"
     outcome: str = "clean"  # Possible outcomes: clean, degraded, or blocked.
@@ -437,6 +443,8 @@ class ShutdownReport:
     timeout_used: float = 0.0
     resources_released: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
+    pending_callbacks: int = 0
+    active_callbacks: int = 0
 
 
 @dataclass
@@ -500,6 +508,7 @@ class PoolGeneration:
     shutdown_attempted: bool = False
     submission_uncertain: bool = False
     executor_handles: list = field(default_factory=list)
+    unused_pool_proven: bool = False
 
 
 # ---------------------------------------------------------------------------
