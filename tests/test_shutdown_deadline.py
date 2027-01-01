@@ -14,6 +14,7 @@ pool workers at interpreter exit, so the process could outlive the window.
 from importlib.util import find_spec
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,31 +40,53 @@ def test_tts_runs_on_a_daemon_thread():
     assert "get_atomic_manager().execute(" not in tts
 
 
-def test_shutdown_cancels_lanes_without_waiting():
+def test_shutdown_cancels_lanes_without_waiting(monkeypatch):
     if find_spec("gi") is None:
         pytest.skip("PyGObject is unavailable")
+    import anura.core.atomic_task_manager as task_module
     from anura.core.atomic_task_manager import AtomicTaskManager
 
+    class Cancellable:
+        def __init__(self):
+            self.cancelled = threading.Event()
+
+        @classmethod
+        def new(cls):
+            return cls()
+
+        def cancel(self):
+            self.cancelled.set()
+
+        def is_cancelled(self):
+            return self.cancelled.is_set()
+
+    # CI injects a generic Gio stub whose is_cancelled() is truthy even
+    # before cancellation. Model this one stateful dependency explicitly.
+    monkeypatch.setattr(task_module, "Gio", SimpleNamespace(Cancellable=Cancellable))
     manager = AtomicTaskManager()
+    monkeypatch.setattr(manager, "_schedule_dispatch", lambda *args: None)
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
 
     def work():
         entered.set()
-        assert release.wait(10)
-
-    task = manager.execute(work, lane="shutdown")
-    assert entered.wait(5)
+        release.wait()
 
     def close():
-        manager.shutdown()
+        assert manager.shutdown() is None
         closed.set()
 
     closer = threading.Thread(target=close)
-    closer.start()
     try:
+        task = manager.execute(work, lane="shutdown")
+        assert entered.wait(5)
+        with manager._state_lock:
+            cancellable = manager._task_records[task].cancellable
+        closer.start()
         assert closed.wait(5), "shutdown waited for the blocked worker"
         assert manager.is_cancelled(task)
+        assert cancellable.is_cancelled()
     finally:
         release.set()
-        closer.join(10)
+        if closer.ident is not None:
+            closer.join(10)
         manager.shutdown_and_drain(10)
