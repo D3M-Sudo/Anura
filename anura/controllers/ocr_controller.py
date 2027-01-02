@@ -106,6 +106,13 @@ class OcrController(GObject.GObject, SignalManagerMixin):
         best text and cleaned it; re-processing the raw OcrResult on the main thread would
         both waste CPU and potentially produce a different (worse) result.
         """
+        # A queued completion can arrive after the window or controller has
+        # been torn down. Do not emit signals or desktop notifications then.
+        window = self._window_ref()
+        if window is None or self._window is None:
+            logger.debug("OcrController: Window already destroyed, skipping OCR completion.")
+            return
+
         if not text:
             self.emit("error-occurred", _("No text found. Try to grab another region."))
             return

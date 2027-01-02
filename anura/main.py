@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sys
 
-# Bootstrap hardware and logging as early as possible
+# Initialize hardware and logging as early as possible.
 from anura.core.boot import boot_audit
 from anura.core.logger import setup_logging
 
@@ -25,7 +25,7 @@ from gettext import gettext as _
 
 import gi
 
-# Set GTK version requirements before imports
+# Set the required GTK version before importing GI modules.
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Notify", "0.7")
@@ -38,7 +38,7 @@ from loguru import logger
 from anura.config import APP_ID, XDG_DATA_HOME
 from anura.core.resources import load_gresource_bundle
 
-# Load GResource before importing any widgets
+# Load the GResource bundle before importing widgets.
 if not load_gresource_bundle():
     logger.critical("GResource bundle is required to run Anura. The application cannot start.")
     sys.exit(1)
@@ -154,7 +154,17 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
 
         from anura.core.atomic_task_manager import get_atomic_manager
 
-        get_atomic_manager().shutdown()
+        manager = get_atomic_manager()
+        # Do not wait on the GTK context for retained resources. The daemon
+        # reaper retains ownership while the process lives, but process exit
+        # can interrupt its work before release is proven.
+        manager.shutdown()
+        report = manager.last_shutdown_report()
+        if report is not None:
+            logger.debug(
+                f"AtomicTaskManager shutdown report: outcome={report.outcome}, "
+                f"unresolved={report.unresolved_submissions}, retained={len(report.retained_generations)}"
+            )
 
         Adw.Application.do_shutdown(self)
 
@@ -173,7 +183,7 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
         with contextlib.suppress(Exception):
             get_clipboard_service().cancel_pending_operations()
 
-        # #536: clean up TTS only if it was actually used. The lazy getter used
+        # #536: Clean up TTS only if it was actually used. The lazy getter used
         # to construct TTSService — and start a network fetch of the Google
         # language catalog — during shutdown of a silent CLI run that never
         # touched TTS.
@@ -289,7 +299,7 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
     def _on_uri_detected(self, _controller, url: str, copy_requested: bool) -> None:
         win = self.get_active_window()
 
-        # #529: loopback and private-network destinations always need an
+        # #529: Loopback and private-network destinations always need an
         # explicit confirmation, even when autolinks is enabled: a crafted QR
         # code must not drive the browser into a local administration UI or an
         # intranet service that trusts browser-originated requests.
@@ -310,13 +320,21 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
                 priority="high",
             )
 
-        # Handle URL Clipboard (respecting global autocopy or explicit request)
+        # Handle URL clipboard requests according to global autocopy or explicit user intent.
         if self.settings.get_boolean("autocopy") or copy_requested:
             get_clipboard_service().set(url)
             if win and not auto_open:
                 win.show_toast(_("URL copied to clipboard"))
 
     def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        """Handle command-line options for the application.
+
+        Args:
+            command_line: Application command-line invocation to process.
+
+        Returns:
+            Exit status for the requested command.
+        """
         options_dict = command_line.get_options_dict()
         # A G_OPTION_ARG_FILENAME option is a bytestring ('ay'): unpack() turns it into a
         # list of ints, which Path() rejects with a TypeError. Read it before end() empties
@@ -381,12 +399,16 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
         return False, None, "Backend not initialized", None, ""
 
     def _get_release_notes(self) -> str:
-        """Get release notes from generated _release_notes module.
+        """Get release notes from the generated _release_notes module.
 
         Adw.AboutDialog parses the value as AppStream/Pango markup and rejects
         bare text (libxml: "The document must start with an element"). Wrap any
-        non-element-leading content in <p> as a safety net so the Novità window
-        always opens, even with stale or empty release notes.
+        content that does not start with an element in a paragraph as a
+        fallback so the What's New window opens even when release notes are
+        stale or empty.
+
+        Returns:
+            Release notes formatted as AppStream/Pango markup.
         """
         notes: str | None = None
         try:
@@ -401,7 +423,7 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
 
         stripped = notes.lstrip()
         if not stripped.startswith("<"):
-            # Bare text — wrap so libxml accepts it as a valid document
+            # Wrap bare text so libxml accepts it as a valid document.
             notes = f"<p>{html.escape(notes)}</p>"
         return notes
 
@@ -484,7 +506,7 @@ class AnuraApplication(Adw.Application, SignalManagerMixin):
             # connected in _setup_window_signals.
             return
 
-        # Headless/Silent mode: perform direct dispatching
+        # Dispatch the result directly in headless or silent mode.
         from anura.models.ocr import OcrResult
         from anura.services.result_dispatcher import get_result_dispatcher
 

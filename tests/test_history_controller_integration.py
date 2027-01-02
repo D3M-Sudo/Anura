@@ -10,6 +10,8 @@ import pytest
 from anura.models.ocr import OcrResult
 from anura.services.history_service import HistoryService
 
+pytestmark = pytest.mark.usefixtures("mock_ocr_notifications")
+
 
 class MockWindow:
     """Minimal window stand-in matching the OcrController contract."""
@@ -53,7 +55,7 @@ def test_history_disabled_records_nothing(headless_gi_mocks, tmp_path):
     assert service.get_entries() == []
 
 
-def test_history_enabled_records_entry(headless_gi_mocks, tmp_path):
+def test_history_enabled_records_entry(headless_gi_mocks, tmp_path, mock_ocr_notifications):
     service = HistoryService(base_dir=tmp_path)
     window = MockWindow(enabled=True)
     ctrl = _make_controller(window, service)
@@ -63,6 +65,7 @@ def test_history_enabled_records_entry(headless_gi_mocks, tmp_path):
     entries = service.get_entries()
     assert len(entries) == 1
     assert entries[0].text == "hello world"
+    mock_ocr_notifications.show.assert_called_once()
 
 
 # ---------------------------------------------------------------------- #

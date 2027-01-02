@@ -37,6 +37,7 @@ import sys
 from unittest.mock import MagicMock
 
 import pytest
+from task_lifecycle_observer import observe_task_lifecycle as observe_task_lifecycle
 
 # ---------------------------------------------------------------------------
 # Pillar 2 — Set CI mode flag early, at module level, so downstream code
@@ -356,6 +357,19 @@ def tmp_tessdata(tmp_path):
     (tessdata / "eng.traineddata").write_bytes(b"fake-model")
     (tessdata / "ita.traineddata").write_bytes(b"fake-model")
     return tessdata
+
+
+@pytest.fixture
+def mock_ocr_notifications(headless_gi_mocks, monkeypatch):
+    """Keep OCR controller tests from sending notifications to the desktop."""
+    from unittest.mock import MagicMock
+
+    import anura.controllers.ocr_controller as ocr_controller
+
+    service = MagicMock(name="ocr_notification_service")
+    service.is_available.return_value = True
+    monkeypatch.setattr(ocr_controller, "get_notification_service", lambda: service)
+    return service
 
 
 @pytest.fixture(autouse=True)

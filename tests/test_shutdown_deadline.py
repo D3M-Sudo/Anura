@@ -11,7 +11,12 @@ blocked until the TTS generation finished its sequential gTTS requests (up to
 pool workers at interpreter exit, so the process could outlive the window.
 """
 
+from importlib.util import find_spec
 from pathlib import Path
+import threading
+from types import SimpleNamespace
+
+import pytest
 
 
 def _manager_source() -> str:
@@ -25,15 +30,6 @@ def _method_body(name: str, source: str) -> str:
     return rest if end == -1 else rest[:end]
 
 
-def _code_only(body: str) -> str:
-    """Strip the docstring so prose about a removed call is not matched."""
-    start = body.find('"""')
-    end = body.find('"""', start + 3)
-    if start == -1 or end == -1:
-        return body
-    return body[:start] + body[end + 3 :]
-
-
 def test_tts_runs_on_a_daemon_thread():
     daemon_body = _method_body("execute_daemon", _manager_source())
     tts = Path("anura/controllers/tts_controller.py").read_text(encoding="utf-8")
@@ -44,9 +40,53 @@ def test_tts_runs_on_a_daemon_thread():
     assert "get_atomic_manager().execute(" not in tts
 
 
-def test_shutdown_cancels_lanes_without_waiting():
-    body = _code_only(_method_body("shutdown", _manager_source()))
+def test_shutdown_cancels_lanes_without_waiting(monkeypatch):
+    if find_spec("gi") is None:
+        pytest.skip("PyGObject is unavailable")
+    import anura.core.atomic_task_manager as task_module
+    from anura.core.atomic_task_manager import AtomicTaskManager
 
-    assert "self.cancel_all_lanes()" in body
-    assert "thread_executor.shutdown(wait=False, cancel_futures=True)" in body
-    assert "thread_executor.shutdown(wait=True" not in body
+    class Cancellable:
+        def __init__(self):
+            self.cancelled = threading.Event()
+
+        @classmethod
+        def new(cls):
+            return cls()
+
+        def cancel(self):
+            self.cancelled.set()
+
+        def is_cancelled(self):
+            return self.cancelled.is_set()
+
+    # CI injects a generic Gio stub whose is_cancelled() is truthy even
+    # before cancellation. Model this one stateful dependency explicitly.
+    monkeypatch.setattr(task_module, "Gio", SimpleNamespace(Cancellable=Cancellable))
+    manager = AtomicTaskManager()
+    monkeypatch.setattr(manager, "_schedule_dispatch", lambda *args: None)
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def work():
+        entered.set()
+        release.wait()
+
+    def close():
+        assert manager.shutdown() is None
+        closed.set()
+
+    closer = threading.Thread(target=close)
+    try:
+        task = manager.execute(work, lane="shutdown")
+        assert entered.wait(5)
+        with manager._state_lock:
+            cancellable = manager._task_records[task].cancellable
+        closer.start()
+        assert closed.wait(5), "shutdown waited for the blocked worker"
+        assert manager.is_cancelled(task)
+        assert cancellable.is_cancelled()
+    finally:
+        release.set()
+        if closer.ident is not None:
+            closer.join(10)
+        manager.shutdown_and_drain(10)
